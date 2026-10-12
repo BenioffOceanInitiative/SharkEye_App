@@ -73,7 +73,8 @@ class HeadlessVideoProcessor():
         video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        custom_tracker = CustomTracker(sam_model_path=self.sam_model_path)
+        # The CLI never exports clips/training frames, so keep no per-track frame history.
+        custom_tracker = CustomTracker(sam_model_path=self.sam_model_path, retain_frames=False)
         # Per-video FOV so length math matches the GUI (previously defaulted).
         fov = resolve_fov_radians(self.drone_type, video_width, video_height, self.drone_settings)
         if fov is not None:

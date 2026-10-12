@@ -71,6 +71,7 @@ import math
 from pathlib import Path
 from segmentation.segmentation_model import (
     run_prediction,
+    empty_torch_cache,
     calculate_shark_length_from_pixel,
     find_pixel_length,
     draw_mask,
@@ -105,6 +106,7 @@ from tracking import (
     calculate_adjusted_shark_length, DRONE_ALTITUDE_M, SENSOR_WIDTH_MM, FOCAL_LENGTH_MM,
     MODEL_WIDTH, MODEL_HEIGHT, ORIGINAL_WIDTH, ORIGINAL_HEIGHT, ASPECT_RATIO,
     DEFAULT_DRONE_SETTINGS, resolve_fov_radians,
+    AsyncFrameEncoder, downscale_frame_to_fit, fit_dims,
 )
 
 # Use a constant for the model path
@@ -1636,20 +1638,8 @@ def render_annotation_preview(annotation_color, box_thickness, text_thickness, t
                       interpolation=cv2.INTER_AREA)
 
 
-def _downscale_frame_to_fit(frame, max_w, max_h):
-    """Resize ``frame`` down to fit within ``(max_w, max_h)`` keeping aspect; return it
-    unchanged if already within bounds.
-
-    INTER_LINEAR, not INTER_AREA: on a real 5.3K drone frame the whole "resize + write a
-    1080p JPG" costs ~10ms with LINEAR vs ~34ms with AREA (and ~58ms writing the full-res
-    JPG). These are the training/upload frames feeding a 640-input model, so 1080p LINEAR
-    is far more resolution than needed and the aliasing difference is irrelevant."""
-    h, w = frame.shape[:2]
-    if w <= max_w and h <= max_h:
-        return frame
-    scale = min(max_w / w, max_h / h)
-    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))),
-                      interpolation=cv2.INTER_LINEAR)
+# Shared with tracking.AsyncFrameEncoder so the encoder and the exporters agree on size.
+_downscale_frame_to_fit = downscale_frame_to_fit
 
 
 def encode_track_clips(payload, output_dir, video_name, annotation_color,
@@ -1710,30 +1700,42 @@ def encode_track_clips(payload, output_dir, video_name, annotation_color,
                 if frame is None:
                     continue
 
+                # Frames arrive as <=1080p JPEG bytes (AsyncFrameEncoder; ndim == 1): decode
+                # for the clip writer and write the bytes to disk as-is. A raw (h, w, 3)
+                # frame (encoder disabled) takes the legacy resize + imwrite path.
+                encoded = frame if frame.ndim == 1 else None
+                if encoded is not None:
+                    small = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                    if small is None:
+                        continue
+                else:
+                    small = _downscale_frame_to_fit(frame, UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H)
+
                 if writer is None:
-                    oh, ow = frame.shape[:2]
-                    orig_size = (ow, oh)
-                    # The clip + per-frame JPGs are written at <=1080p: the review player
-                    # decodes the whole clip on the UI thread (5.3K was slow to load) and
-                    # the uploader downscales to 1080p anyway. Writing full 5.3K here was
-                    # the dominant cost of this background stage (~58ms JPG + ~38ms MP4 per
-                    # frame vs ~10ms + a few ms at 1080p). meta.json records the CLIP dims,
-                    # so the review overlay maps the normalized boxes onto it correctly.
-                    cw, ch = _downscale_frame_to_fit(frame, UPLOAD_IMAGE_MAX_W,
-                                                     UPLOAD_IMAGE_MAX_H).shape[1::-1]
-                    frame_size = (cw, ch)
+                    # orig_size = source dims (box coords are normalized by them). The clip
+                    # and JPGs are <=1080p: the review player decodes the whole clip and the
+                    # uploader downscales to 1080p anyway, and writing full 5.3K was the
+                    # dominant cost of this stage. meta.json records the CLIP dims so the
+                    # review overlay maps the normalized boxes onto it correctly.
+                    orig_size = tuple(track.get('frame_size') or (
+                        (frame.shape[1], frame.shape[0]) if encoded is None
+                        else (small.shape[1], small.shape[0])))
+                    frame_size = (small.shape[1], small.shape[0])
                     writer = cv2.VideoWriter(clip_path, fourcc, fps, frame_size)
                     if not writer.isOpened():
                         logger.error(f"Could not open video writer for {clip_path}; skipping track {key}")
                         writer = None
                         break
 
-                # One downscale serves both the clip and the JPG.
-                small = _downscale_frame_to_fit(frame, UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H)
                 if (small.shape[1], small.shape[0]) != frame_size:
                     small = cv2.resize(small, frame_size)   # guard a stray odd-sized frame
                 writer.write(small)
-                cv2.imwrite(os.path.join(track_frames_dir, f"frame_{seq:04d}.jpg"), small)
+                jpg_path = os.path.join(track_frames_dir, f"frame_{seq:04d}.jpg")
+                if encoded is not None:
+                    with open(jpg_path, "wb") as jf:
+                        jf.write(encoded.tobytes())
+                else:
+                    cv2.imwrite(jpg_path, small)
 
                 pos = positions[frame_idx] if frame_idx < len(positions) else None
                 conf = confidences[frame_idx] if frame_idx < len(confidences) else None
@@ -1829,14 +1831,28 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
                 if positions is None or frames is None:
                     continue
 
+                orig_size = track.get("frame_size")
                 for frame_idx, (pos, frame) in enumerate(zip(positions, frames)):
                     x, y, w, h = pos
                     if frame is None:
                         continue
-                    try:
-                        height, width = frame.shape[:2]
-                    except Exception:
-                        continue
+                    encoded = None
+                    if frame.ndim == 1:
+                        # <=1080p JPEG bytes from the AsyncFrameEncoder. Positions are in
+                        # source pixels: normalize by the source size (scale-free), and
+                        # scale the COCO pixel bbox onto the JPEG's dimensions.
+                        if not orig_size:
+                            continue
+                        width, height = orig_size
+                        jw, jh = fit_dims(width, height, UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H)
+                        encoded = frame
+                    else:
+                        try:
+                            height, width = frame.shape[:2]
+                        except Exception:
+                            continue
+                        jw, jh = width, height
+                    sx, sy = jw / width, jh / height
 
                     x_min = max(0, int(x - w / 2))
                     y_min = max(0, int(y - h / 2))
@@ -1850,9 +1866,10 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
                         continue
 
                     image_basename = f"{video_stem}_track{track_id}_frame{frame_idx:04d}"
-                    success, encoded = cv2.imencode(".jpg", frame)
-                    if not success:
-                        continue
+                    if encoded is None:
+                        success, encoded = cv2.imencode(".jpg", frame)
+                        if not success:
+                            continue
 
                     if fmt == "yolo":
                         image_path_in_zip = os.path.join(yolo_data_dir, image_basename + ".jpg")
@@ -1869,14 +1886,14 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
                         image_filename = image_basename + ".jpg"
                         zipf.writestr(os.path.join("images", image_filename), encoded.tobytes())
                         coco["images"].append({
-                            "id": image_id, "width": int(width), "height": int(height),
+                            "id": image_id, "width": int(jw), "height": int(jh),
                             "file_name": image_filename, "license": 0, "flickr_url": "",
                             "coco_url": "", "date_captured": 0,
                         })
                         coco["annotations"].append({
                             "id": annotation_id, "image_id": image_id, "category_id": 1,
-                            "segmentation": [], "area": float(box_w * box_h),
-                            "bbox": [float(x_min), float(y_min), float(box_w), float(box_h)],
+                            "segmentation": [], "area": float(box_w * sx * box_h * sy),
+                            "bbox": [float(x_min * sx), float(y_min * sy), float(box_w * sx), float(box_h * sy)],
                             "iscrowd": 0,
                             "attributes": {"occluded": False, "rotation": 0.0,
                                            "track_id": track_id, "keyframe": True},
@@ -2006,7 +2023,10 @@ class VideoProcessingWorker(QObject):
         # reports 0 fps. (grab-through mode reads POS_MSEC directly and ignores this.)
         fps = cap.get(cv2.CAP_PROP_FPS) or 30
 
-        custom_tracker = CustomTracker()
+        # Track frame history is JPEG-encoded off-thread as it arrives instead of holding
+        # raw full-res frames until the export (see AsyncFrameEncoder).
+        frame_encoder = AsyncFrameEncoder(UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H)
+        custom_tracker = CustomTracker(frame_encoder=frame_encoder)
         video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         _log(f"opened {video_width}x{video_height} frames={total_frames} fps={fps}")
@@ -2114,8 +2134,12 @@ class VideoProcessingWorker(QObject):
                 if had_detection or (now - last_preview) >= preview_interval:
                     # Draw boxes + downscale only when we actually emit: the preview
                     # widget is far smaller than a source frame, so shipping full 4K wastes CPU.
-                    preview = self.draw_bounding_boxes(frame, detections) if had_detection else frame
-                    preview = downscale_for_preview(preview)
+                    # Shrink FIRST, then draw: drawing on the source copied the whole
+                    # full-res frame (12-67MB) only to throw it away a line later.
+                    preview = downscale_for_preview(frame)
+                    if had_detection:
+                        preview = self.draw_bounding_boxes(preview, detections,
+                                                           scale=preview.shape[1] / frame.shape[1])
                     # Build an owned QImage on the worker thread. Queuing raw np.ndarray
                     # via pyqtSignal has aborted frozen Windows builds in Qt6Core
                     # (0xc0000409) before any frame appeared.
@@ -2133,6 +2157,10 @@ class VideoProcessingWorker(QObject):
 
         infer_time = time.perf_counter() - infer_start
         cap.release()
+        frame_encoder.close()   # flush pending encodes: track['frames'] is complete after this
+        # YOLO's cached activations (~1GB on MPS) are idle during segmentation; hand them
+        # back so the two models' working sets don't stack. The next video re-grows them in ms.
+        empty_torch_cache()
         _log(f"infer loop done sampled={frames_sampled} dets={total_detections} t={infer_time:.2f}s")
 
         if not QThread.currentThread().isInterruptionRequested():
@@ -2289,20 +2317,27 @@ class VideoProcessingWorker(QObject):
                 'confidences': list(track.get('confidences', [])),
                 'timestamps': list(track.get('timestamps', [])),
                 'longest_timestamp': track.get('longest_timestamp'),
+                'frame_size': track.get('frame_size'),
             }
         return payload
 
     @staticmethod
-    def draw_bounding_boxes(frame, detections):
+    def draw_bounding_boxes(frame, detections, scale=1.0):
+        """Draw source-pixel ``detections`` on ``frame``. ``scale`` maps source pixels onto
+        ``frame`` when it is a downscaled copy (the live preview), so the full-res frame
+        never has to be copied just to be shrunk afterwards."""
         frame_with_boxes = frame.copy()
+        thickness = 2 if scale == 1.0 else max(1, int(round(2 * scale)))
+        font_scale = 2 if scale == 1.0 else 2 * scale
         for x, y, w, h, confidence in detections:
-            cv2.rectangle(frame_with_boxes, 
-                          (int(x - w/2), int(y - h/2)), 
-                          (int(x + w/2), int(y + h/2)), 
-                          (0, 255, 0), 2)
+            x, y, w, h = x * scale, y * scale, w * scale, h * scale
+            cv2.rectangle(frame_with_boxes,
+                          (int(x - w/2), int(y - h/2)),
+                          (int(x + w/2), int(y + h/2)),
+                          (0, 255, 0), thickness)
             label = f"Shark: {confidence:.2f}"
             cv2.putText(frame_with_boxes, label, (int(x - w/2), int(y - h/2) - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 255, 0), 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 255, 0), thickness)
         return frame_with_boxes
 
     def processing_finished(self, tracks):
@@ -2556,6 +2591,7 @@ class ModelLoader(QObject):
                 warmup_frame = np.zeros((ORIGINAL_HEIGHT, ORIGINAL_WIDTH, 3), dtype=np.uint8)
                 model(warmup_frame, classes=[0], verbose=False)
                 logger.info("Model warmup complete")
+                empty_torch_cache()   # drop the warm-up activations; the first video re-grows them in ms
             except Exception as e:
                 logger.warning(f"Model warmup skipped: {e}")
         except Exception as e:
@@ -2568,6 +2604,7 @@ class ModelLoader(QObject):
             predictor = get_sam_predictor()
             predictor.set_image(np.zeros((640, 640, 3), dtype=np.uint8))
             predictor.reset_image()  # free the warmup embedding; keep the loaded weights
+            empty_torch_cache()      # ...and the warm-up activations the allocator would otherwise cache
             logger.info("SAM warmup complete")
         except Exception as e:
             logger.warning(f"SAM warmup skipped: {e}")
@@ -6120,6 +6157,79 @@ def signal_handler(signum, frame):
     logger.info(f"Received signal {signum}")
     QApplication.quit()
 
+class _JpegFrameSequence:
+    """Lazy, list-like backing store for a review clip: the per-track
+    shark_frames/<clip>/frame_NNNN.jpg files (written by encode_track_clips in the same
+    order and size as the clip) kept as compressed bytes and decoded on access.
+
+    A 60-frame 1080p clip is ~360MB as raw BGR arrays but ~20MB as JPEG; decoding one
+    frame costs ~3ms, well under the 100ms playback tick. A one-frame cache keeps
+    repaints (resize, overlay toggles) from re-decoding the frame on screen.
+    """
+
+    def __init__(self, blobs):
+        self._blobs = blobs
+        self._cache_index = None
+        self._cache_frame = None
+
+    def __len__(self):
+        return len(self._blobs)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        if self._cache_index != i:
+            self._cache_frame = cv2.imdecode(self._blobs[i], cv2.IMREAD_COLOR)
+            self._cache_index = i
+        return self._cache_frame
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
+def _load_clip_frames(path):
+    """Frames of a tracking_gifs/<video>_<track>.mp4 review clip.
+
+    Prefers the JPEG sidecar directory shark_frames/<video>_<track>/ (same frames, same
+    size, same order) read as compressed bytes — see _JpegFrameSequence — and falls back
+    to decoding the whole MP4 into raw arrays when the sidecar is missing or its frame
+    count disagrees with the clip (older experiments, partial exports).
+    """
+    sidecar = os.path.join(os.path.dirname(os.path.dirname(path)), "shark_frames",
+                           os.path.splitext(os.path.basename(path))[0])
+    try:
+        names = sorted(n for n in os.listdir(sidecar)
+                       if n.startswith("frame_") and n.endswith(".jpg"))
+    except OSError:
+        names = []
+    if names:
+        cap = cv2.VideoCapture(path)
+        clip_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+        cap.release()
+        if clip_count <= 0 or clip_count == len(names):
+            blobs = []
+            for n in names:
+                with open(os.path.join(sidecar, n), "rb") as f:
+                    blobs.append(np.frombuffer(f.read(), dtype=np.uint8))
+            return _JpegFrameSequence(blobs)
+
+    frames = []
+    cap = cv2.VideoCapture(path)
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames.append(frame)
+    finally:
+        cap.release()
+    return frames
+
+
 class FramePlayer(QLabel):
     resized = pyqtSignal()
     # (current index, total frames) — drives the review scrubber and frame counter.
@@ -6434,16 +6544,7 @@ class FramePlayer(QLabel):
         self._clear_height_constraints()
         self.clear()
 
-        frames = []
-        cap = cv2.VideoCapture(path)
-        try:
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                frames.append(frame)
-        finally:
-            cap.release()
+        frames = _load_clip_frames(path)
 
         if not frames:
             self.clear()
@@ -6626,7 +6727,7 @@ class HeadlessVideoProcessor(VideoProcessingWorker):
         cap = cv2.VideoCapture(self.video_path)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        custom_tracker = CustomTracker()
+        custom_tracker = CustomTracker(retain_frames=False)
         video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 

@@ -23,9 +23,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+import queue
+import threading
 
 from log_config import get_logger
 from segmentation.segmentation_model import (
+    empty_torch_cache,
     run_prediction, find_pixel_length, calculate_shark_length_from_pixel, draw_mask,
 )
 
@@ -115,6 +118,93 @@ def calculate_adjusted_shark_length(length_raw):
     return length_adj
 
 
+def fit_dims(w, h, max_w, max_h):
+    """Dimensions of ``(w, h)`` scaled down to fit within ``(max_w, max_h)`` keeping
+    aspect; unchanged if already within bounds. Shared by downscale_frame_to_fit and the
+    training-zip exporter so both agree on the size of an encoded frame."""
+    if w <= max_w and h <= max_h:
+        return (w, h)
+    scale = min(max_w / w, max_h / h)
+    return (max(1, int(w * scale)), max(1, int(h * scale)))
+
+
+def downscale_frame_to_fit(frame, max_w, max_h):
+    """Resize ``frame`` down to fit within ``(max_w, max_h)`` keeping aspect; return it
+    unchanged if already within bounds.
+
+    INTER_LINEAR, not INTER_AREA: on a real 5.3K drone frame the whole "resize + write a
+    1080p JPG" costs ~10ms with LINEAR vs ~34ms with AREA (and ~58ms writing the full-res
+    JPG). These are the training/upload frames feeding a 640-input model, so 1080p LINEAR
+    is far more resolution than needed and the aliasing difference is irrelevant."""
+    h, w = frame.shape[:2]
+    tw, th = fit_dims(w, h, max_w, max_h)
+    if (tw, th) == (w, h):
+        return frame
+    return cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
+
+
+class AsyncFrameEncoder:
+    """Background JPEG encoder for the per-track frame history.
+
+    The tracker used to keep up to 100 RAW full-resolution frames per track (12MB each
+    at 2688x1512, ~67MB at 5.3K) until the end-of-video export. Measured on a 54s clip
+    with ten tracks that was 6.7GB — the single largest allocation in the app and what
+    pushes a 16GB laptop into swap (and would get an iPad killed outright). Every
+    consumer of that history (clip encoder, shark_frames/ JPGs, training zip) only ever
+    writes frames downscaled to <=1080p, so this encodes each frame to a <=1080p JPEG as
+    it arrives and the track deque holds ~0.3MB of bytes instead of a raw frame.
+
+    It runs on its own thread so the inference loop never pays for the resize + encode
+    (cv2 releases the GIL for both, so it overlaps with decode/YOLO). The queue is
+    bounded: at most ``max_pending`` raw frames are alive awaiting encode, so a burst of
+    detections cannot re-create the hoard — submit() applies backpressure instead.
+
+    Consumers detect an encoded frame by ``frame.ndim == 1`` (a uint8 byte vector from
+    cv2.imencode) and cv2.imdecode it; a raw ``(h, w, 3)`` array still takes the old path.
+    """
+
+    def __init__(self, max_w=1920, max_h=1080, max_pending=8, jpeg_quality=95):
+        self.max_w, self.max_h = max_w, max_h
+        self._params = [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+        self._q = queue.Queue(maxsize=max_pending)
+        self.errors = 0
+        self._thread = threading.Thread(target=self._run, name="frame-encoder", daemon=True)
+        self._thread.start()
+
+    def submit(self, track, frame):
+        """Queue ``frame`` for encoding into ``track['frames']``; blocks when the queue is full."""
+        self._q.put((track, frame))
+
+    def _run(self):
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                track, frame = item
+                small = downscale_frame_to_fit(frame, self.max_w, self.max_h)
+                ok, buf = cv2.imencode(".jpg", small, self._params)
+                if ok:
+                    track['frames'].append(buf)
+                else:
+                    self.errors += 1
+            except Exception as e:
+                self.errors += 1
+                logger.warning(f"[frame-encoder] encode failed: {e}")
+            finally:
+                self._q.task_done()
+
+    def flush(self):
+        """Block until every submitted frame has been encoded."""
+        self._q.join()
+
+    def close(self):
+        """Flush, then stop the thread. Safe to call more than once."""
+        if self._thread.is_alive():
+            self._q.put(None)
+            self._thread.join()
+
+
 class CustomTracker:
     # Cost returned for a track whose last sighting is older than the grace period:
     # large enough to always exceed distance_threshold (so the Hungarian pairing is
@@ -144,7 +234,8 @@ class CustomTracker:
     _VELOCITY_EMA_ALPHA = 0.5
 
     def __init__(self, distance_threshold=250, min_frames=None, confidence_threshold=None,
-                 fov_radians=None, drone_altitude=None, sam_model_path=None):
+                 fov_radians=None, drone_altitude=None, sam_model_path=None,
+                 frame_encoder=None, retain_frames=True):
         # Detection thresholds default to the GUI's QSettings when not passed (so the app
         # keeps auto-configuring from user settings), but callers without Qt — the headless
         # CLI — pass them explicitly and never touch QSettings. Lazy import keeps this
@@ -190,6 +281,12 @@ class CustomTracker:
         # SAM checkpoint for length segmentation. None -> run_prediction uses its default
         # cached predictor (GUI path); the CLI passes an explicit --sam_model_path.
         self.sam_model_path = sam_model_path
+        # Per-track frame history policy. frame_encoder (an AsyncFrameEncoder): frames are
+        # JPEG-encoded off-thread into track['frames'] (the GUI path). Otherwise
+        # retain_frames=True keeps raw frame references (legacy; expensive) and
+        # retain_frames=False keeps none (callers that never export clips/training frames).
+        self.frame_encoder = frame_encoder
+        self.retain_frames = retain_frames
         # Per-video association telemetry. update() makes the fragmentation-critical
         # decisions (re-link vs. new id, gate rejection, unassigned detection) silently;
         # these counters let the app emit an [assoc] summary so id-churn is legible from
@@ -313,10 +410,12 @@ class CustomTracker:
             'unique_id': self.next_id,
             'positions': deque([(x, y, w, h)], maxlen=100),
             'confidences': deque([confidence], maxlen=100),
-            # Each cap.retrieve() returns a fresh buffer that is never mutated in place
-            # (all consumers copy before drawing), so store references rather than paying
-            # for a full-frame copy per detection.
-            'frames': deque([frame], maxlen=100),
+            # Per-detection frame history for the clip / training-frame export. Filled by
+            # _store_frame: <=1080p JPEG bytes via the AsyncFrameEncoder (GUI), raw frame
+            # references (legacy), or not at all. Raw frames are safe to hold by reference:
+            # each decode yields a fresh buffer and all consumers copy before drawing.
+            'frames': self._new_frame_deque(),
+            'frame_size': (frame.shape[1], frame.shape[0]),   # source (w, h); labels normalize by it
             'timestamps': deque([timestamp], maxlen=100),
             'lengths': deque([length], maxlen=100),
             'best_frame': frame,
@@ -334,7 +433,19 @@ class CustomTracker:
             'label': 'Shark',
             'track_frames': []
         }
+        self._store_frame(self.tracks[self.next_id], frame)
         self.next_id += 1
+
+    def _new_frame_deque(self):
+        if self.frame_encoder is not None or self.retain_frames:
+            return deque(maxlen=100)
+        return None
+
+    def _store_frame(self, track, frame):
+        if self.frame_encoder is not None:
+            self.frame_encoder.submit(track, frame)
+        elif self.retain_frames:
+            track['frames'].append(frame)
 
     def _update_track(self, track_id, detection, frame, timestamp):
         x, y, w, h, confidence = detection
@@ -351,7 +462,7 @@ class CustomTracker:
         
         track['positions'].append((x, y, w, h))
         track['confidences'].append(confidence)
-        track['frames'].append(frame)
+        self._store_frame(track, frame)
         track['timestamps'].append(timestamp)
         track['lengths'].append(length)
 
@@ -504,6 +615,10 @@ class CustomTracker:
 
             images_saved += 1
 
+        # Return SAM's cached activation blocks to the OS. The caching allocator otherwise
+        # holds the encoder's peak working set (~1-2GB) for the rest of the session;
+        # re-growing it on the next video costs milliseconds.
+        empty_torch_cache()
         logger.info(f"[segmentation] saved {images_saved} track image(s)")
 
     def reset(self):
