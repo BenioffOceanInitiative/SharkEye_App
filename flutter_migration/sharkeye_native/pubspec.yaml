@@ -1,0 +1,28 @@
+# Flutter plugin that owns all native code (decode + inference + tracking).
+name: sharkeye_native
+description: Native video inference pipeline for SharkEye (iPadOS, macOS, Windows).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  pigeon: ^22.0.0
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: SharkeyeNativePlugin
+        sharedDarwinSource: true   # one Swift/ObjC++ source tree for iOS AND macOS
+      macos:
+        pluginClass: SharkeyeNativePlugin
+        sharedDarwinSource: true
+      windows:
+        pluginClass: SharkeyeNativePluginCApi

@@ -42,3 +42,24 @@ assets/images/image_sources.txt
 # Local scratch/benchmark artifacts (logs, sample clips, screenshots)
 scratch_test/
 perf.txt
+
+# Flutter app (flutter_migration/)
+flutter_migration/models/
+flutter_migration/app/build/
+flutter_migration/app/.dart_tool/
+flutter_migration/app/.idea/
+flutter_migration/app/*.iml
+flutter_migration/app/.flutter-plugins-dependencies
+flutter_migration/app/**/Pods/
+flutter_migration/app/**/Podfile.lock
+flutter_migration/app/**/ephemeral/
+flutter_migration/app/**/.symlinks/
+flutter_migration/sharkeye_native/.dart_tool/
+flutter_migration/sharkeye_native/build/
+
+# Qt app (qt_app/): build dirs and an in-source CMake/Qt Creator configure
+qt_app/.cmake/
+qt_app/.qtcreator/
+qt_app/CMakeFiles/
+qt_app/CMakeCache.txt*
+qt_app/qtcsettings.cmake

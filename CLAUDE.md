@@ -75,5 +75,39 @@ Uploads go to the Google Cloud Function at `https://us-central1-sharkeye-329715.
 - **`src/archive/` is dead code** — an older Kivy/earlier-architecture version. Ignore it unless explicitly asked.
 - **Model weights and the `ocean/` venv are gitignored and huge** — never commit them. `model_weights/*.pt` and `*.pth` are downloaded, not versioned.
 - **Memory budget** (`docs/MEMORY_PROFILE.md`): the app peaks at ~3.6 GB on a 54 s 2688×1512 clip, down from 11.3 GB. Keep it there: never retain raw frames per track (exporters consume JPEG bytes, `ndim == 1`), shrink before drawing/converting for display, call `empty_torch_cache()` after a model phase (never per frame), keep clips/`shark_frames/` at ≤1080p. SAM's image encoder runs in fp16 on MPS/CUDA (`SHARKEYE_SAM_FP16=0` disables). Re-measure with `python src/profile_memory.py --video <clip> --out <dir>` (macOS).
+- **iPad memory** (`docs/MEMORY_PROFILE.md` § Native pipeline): the test iPad is a 4 GB A12X that kills the app at ~3 GB, and the native pipeline peaks at ~1.7 GB there. To keep it there: don't store a `Frame` per track (keep its index and re-decode), never have YOLO and SAM loaded together, and use a SAM encoder from the current `flutter_migration/export_models.py` (the older export needs ~3.8 GB). macOS `phys_footprint` doesn't show IOSurface pixel buffers; check `vmmap -summary`.
 - Length/measurement math assumes a specific source resolution (`ORIGINAL_WIDTH, ORIGINAL_HEIGHT = 2688, 1512`) and downscaled model input (640×640).
 - **Frame sampling** is shared across all three inference loops via generators with a `send(had_detection)` feedback contract. `frame_sampling.iter_sampled_frames` is the grab-through (decode-every-frame) sampler; `keyframe_sampling` decodes only keyframes over empty water and goes dense around detections (`SHARKEYE_KEYFRAME_SAMPLING`, default **on**) — on 5.3K HEVC drone footage it is ~5–10x faster than grab-through with equal recall. In keyframe mode, detection timestamps come from `frame_num/fps`, not `cap.get(POS_MSEC)` — the shared `cap` is not advanced by reads.
+
+## Qt rewrite (`qt_app/`)
+
+A native Qt 6 / C++ remake of the app lives in `qt_app/` (see `qt_app/README.md` and
+`docs/QT_MIGRATION_PLAN.md`). It reuses the C++ pipeline from `flutter_migration/` (`qt_app/core/`:
+keyframe sampler, tracker, ONNX Runtime YOLO + SAM, exporters) under a Qt Quick UI, and writes
+the same `results/<run>/` layout and CSV columns as the Python app, so both apps can review each
+other's runs and share `QSettings("BOSL", "SharkEye_App")`. Build with
+`cmake -S qt_app -B qt_app/build -G Ninja && cmake --build qt_app/build` (needs Homebrew `qt`,
+`cmake`, `ninja`; ONNX models from `flutter_migration/export_models.py`). `qt_app/build/sharkeye_cli`
+is the no-Qt parity CLI. Dev hooks: `SHARKEYE_AUTORUN=<video>`, `SHARKEYE_START_PAGE=review|settings|settings<N>|tour|tour<N>`,
+`SHARKEYE_SCREENSHOT=<png>[,ms]`, `SHARKEYE_MODELS_DIR`; run hook-driven smoke tests with
+`QT_QPA_PLATFORM=offscreen` so no window appears on the desktop. Build/test/deploy steps per platform:
+`docs/QT_DEPLOYMENT.md`.
+
+## Flutter app (`flutter_migration/`)
+
+A Flutter remake of the full PyQt6 UI (macOS/iPadOS/Windows) lives in `flutter_migration/app`
+(see `flutter_migration/README.md`). It drives the same C++ pipeline as the Qt app through the
+`sharkeye_native` plugin, whose `core` symlink points at `qt_app/core` (one pipeline, three
+UIs), and writes the same `results/<run>/` layout and CSV columns. Build with
+`cd flutter_migration/app && flutter pub get && flutter build macos --debug`; regenerate the
+Dart/Swift/C++ glue with `dart run pigeon --input pigeons/sharkeye_api.dart` in
+`sharkeye_native/` after editing the schema. The same dev hooks as the Qt app apply
+(`SHARKEYE_AUTORUN`, `SHARKEYE_START_PAGE=review[:<run>]|settings|help|editor|tour`,
+`SHARKEYE_SCREENSHOT`, `SHARKEYE_MODELS_DIR`). Dart code: `lib/core/` (settings, results
+store/CSV editing, processing queue, uploader, cloud tasks) and `lib/ui/` (one file per
+screen/dialog); `flutter test` runs `test/core_test.dart`. Settings are the real shared
+`QSettings("BOSL", "SharkEye_App")` store (CFPreferences `com.bosl.SharkEye_App` on macOS,
+`HKCU\Software\BOSL\SharkEye_App` on Windows) via the plugin, so running the Flutter app
+changes the Python app's settings too. Note the Python app names clip folders
+`shark_frames/<video.ext>_<id>/` while the C++ core writes `<stem>_<id>/`; readers must accept
+both. macOS and the iPad simulator are verified end to end (simulator setup — models link, copying videos into the app's Documents, `--dart-define` hooks — is in the README); Windows is uncompiled. Remaining migration work, split agent vs. human, is in `flutter_migration/TODO.md`.

@@ -113,18 +113,75 @@ floor for a PyTorch-on-MPS build and the main reason a native iPad port needs Co
 - Keep clips, `shark_frames/` JPGs and training frames at ≤1080p
   (`UPLOAD_IMAGE_MAX_W/H`). The detector runs at 640 input; nothing downstream needs more.
 
-## Implications for an iPad Pro port
+## Native pipeline on iPad (`qt_app/core`, used by the Flutter and Qt apps)
 
-iPadOS has no swap: a foreground app that passes its jetsam limit is killed. The
-limit is roughly half to two thirds of physical RAM with the
-`com.apple.developer.kernel.increased-memory-limit` entitlement — about 6–8 GB usable
-on a 12 GB iPad Pro, 9–11 GB on a 16 GB one (measure on the device; Apple does not
-publish it). A native port (Flutter or Qt for the UI; the pipeline is C++ either way)
-with CoreML fp16 models replaces the 2.5 GB PyTorch pool with well under 1 GB, so
-the pipeline should peak at 2–3 GB even on 5.3K footage **as long as the rules above
-hold**. 12 GB is sufficient; 16 GB buys margin, not survival — a port that retains
-raw 5.3K frames per track (67 MB each) dies on either. Storage is the more likely
-reason to buy the larger tier: one 54 s clip at 2688×1512 writes ~215 MB of results.
+Everything above describes the Python app. iPads run the C++ pipeline with ONNX Runtime, which
+has its own memory profile. Numbers are from 2026-11-03.
+
+**Test device:** iPad Pro 12.9" 3rd gen (iPad8,5, A12X, 4 GB, iOS 18.5), Flutter profile build.
+Footprint plus available memory comes to about 3,005 MB, and every crash report put the app at
+2,956–3,006 MB when it was killed. About 900 MB of RAM is wired, so the
+`increased-memory-limit` entitlement has little left to give on this device. Budget against
+3 GB, not the 6–11 GB estimated for newer iPads.
+
+| Peak physical footprint | Before | After |
+|---|---|---|
+| iPad, 5.4 s 2688×1512 sample, 1 track | killed at ~3,006 MB (6 of 6 runs) | **1,143 MB**, 22.8 s |
+| iPad, 54 s 5472×3078 HEVC stress clip, 10 tracks | not attempted | **1,689 MB**, 288 s |
+| M2 Mac CLI, same sample | 3,994 MB | 815 MB |
+| M2 Mac CLI, 54 s 5312×2988 HEVC stress clip, 10 tracks | 7,699 MB | 1,312 MB |
+
+The stress clips are the sample repeated and upscaled, not real drone footage. On the Mac, the
+CSV, `frames/`, `bounding_boxes/` and `shark_frames/` are byte-identical to the old pipeline at
+both resolutions. Masks are identical at 2.7K; at 5.3K, 1 of 10 mask JPEGs differs by 302 of
+15.8M pixels with no change in length, from turning the encoder's graph optimizer off. The
+iPad's sample-clip CSV and mask are byte-identical to the Mac's.
+
+**Why it crashed:** detection was fine; the SAM encoder was not. A ViT-B global attention block
+builds a `[12, 4096, 4096]` float tensor (805 MB), with several alive at once, so the encoder
+alone peaked at ~3.8 GB. It reached ~7.7 GB by the second track, most likely because ONNX
+Runtime's memory pattern allocates a new block while the first run's arena is still held.
+
+| Change | Where | M2, 5.3K, 10 tracks |
+|---|---|---|
+| Stock | | 7,699 MB |
+| Export attention one head at a time (same weights, embedding identical) | `flutter_migration/export_models.py` | 3,099 MB |
+| Encoder session: no graph optimization, no memory pattern | `SamSegmenter::Load` | 1,352 MB |
+| YOLO unloaded before SAM, SAM loaded only for segmentation | `Pipeline::Run` | 1,314 MB, and detection ~960 → ~510 MB |
+| Re-decode best frames by index; release the decoder during SAM | `Pipeline::Run`, `FrameSource::ReleaseDecoder` | 1,312 MB, and ~1 GB of pixel buffers → 61 MB |
+
+**macOS hides pixel buffers.** `phys_footprint` shows nothing for IOSurface there: `footprint`
+attributes 0 B while `vmmap -summary` shows them mapped. Check `vmmap` when changing how frames
+are held, and don't read the last row's small change as a small saving.
+
+**Surviving low memory.** The CSV and `shark_frames/` are written before SAM and the CSV is
+rewritten after each track, so a kill keeps the run. Before loading SAM and before each track,
+the pipeline compares `os_proc_available_memory()` with what SAM needs; if it won't fit, the
+track keeps its box length and the completion popup says so. Box lengths differ from SAM lengths
+(11.75 ft against 9.59 ft on the sample), so this must never pass silently.
+
+**Rules for the native pipeline**
+
+- Don't store a `Frame` per track. Holding one pins 16–64 MB of decoder memory; keep the index.
+- Keep YOLO and SAM from being loaded together.
+- Keep a re-exported encoder on devices. The stock one still exceeds the iPad's limit, and the
+  memory check cannot tell the two apart. After `export_models.py --encoder-only`, copy
+  `sam_vit_b_encoder.onnx` to **On My iPad › Sharkeye › models**.
+- Run more than one track when measuring. The peak on the sample clip understates long runs,
+  because memory jumps on the second SAM run.
+
+**Measuring:** every `[mem]` log line has footprint, lifetime peak and available memory. Launch
+with `xcrun devicectl device process launch --console --environment-variables
+'{"OS_ACTIVITY_DT_MODE":"enable"}' org.bosl.sharkeye` to see them. Crash evidence is in the device's
+`JetsamEvent-*.ips` files (`devicectl device info files --domain-type systemCrashLogs`).
+
+**Not yet covered:** fixes to the Review screen (Flutter never disposes `ui.Image`s and decodes
+masks and stills at full resolution), real 5.3K footage, and multi-video batches on the iPad.
+On the Mac, four videos in a row level off at about 1.09 GB, because memory SAM used isn't
+returned to the system after unloading. YOLO reloads between videos (about 3 s on the A12X,
+judging by its startup load).
+
+Storage: one 54 s clip at 2688×1512 writes ~215 MB of results.
 
 ## How to reproduce
 
