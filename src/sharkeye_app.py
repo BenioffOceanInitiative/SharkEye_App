@@ -14,9 +14,9 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QProgressBar, QStackedWidget, QSizePolicy, QMessageBox, QDialog, QLayout, 
                              QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit, QTreeWidget, 
                              QTreeWidgetItem, QFormLayout, QHeaderView, QCheckBox, QStackedLayout, QColorDialog,
-                             QSlider, QMenuBar)
+                             QSlider, QMenuBar, QFrame, QScrollArea, QBoxLayout)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
-from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
+from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QFont, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
 from PyQt6.QtSvg import QSvgRenderer  # TODO: remove — unused (moved to theme.py colored_svg_icon)
 from PyQt6.QtSvgWidgets import QSvgWidget
 from PyQt6_SwitchControl import SwitchControl
@@ -58,7 +58,7 @@ import signal
 import json
 import requests
 import zipfile
-from PyQt6.QtWidgets import QProgressDialog
+from PyQt6.QtWidgets import QProgressDialog, QAbstractItemView
 from PyQt6.QtCore import QThread, pyqtSignal
 import shutil
 import tempfile
@@ -136,6 +136,8 @@ from theme import (
     is_dark_mode,
     theme_icon_color,
     warning_text_color,
+    settings_colors,
+    settings_dialog_stylesheet,
     BANNER_BUTTON,
     FLAT_ICON_BUTTON,
 )
@@ -413,31 +415,181 @@ class QComboBox(QComboBox):
     # def _save_previous_text(self):
     #     self.previous_text = self.currentText()
 
+# --- Settings dialog -------------------------------------------------------------------------
+# Same look as the Qt app's SettingsDialog.qml and the Flutter settings dialog: navy title bar,
+# sidebar (combo box page picker when narrow), page heading + subtitle, bordered cards and
+# equal-width button rows. Colors/QSS live in theme.settings_dialog_stylesheet().
+SETTINGS_PAGES = [
+    ("Drone Settings", "Camera field of view for each drone and video resolution. Lengths are converted to feet with these values."),
+    ("Past Experiments", "Export or delete the results of past experiments."),
+    ("Confidence Threshold", "Decide which tracks count as sharks."),
+    ("Detection Labels", "Labels reviewers can assign to each detection."),
+    ("Cloud Features", "Share experiments with the Benioff Ocean Science Laboratory to improve the detection model."),
+    ("Accessibility", "How bounding boxes and labels are drawn on frames."),
+    ("Playback Settings", "How detection clips play on the Review screen."),
+]
+
+DEFAULT_DRONE_SETTINGS = {
+    "Mavic 2 Pro": {"Resolution": {"(2688, 1512)": math.radians(73)}},
+    "Air 2S": {"Resolution": {"(2688, 1512)": math.radians(63.5), "(5472, 3078)": math.radians(82.9)}},
+}
+
+
+def _settings_card() -> QFrame:
+    """Bordered, rounded panel holding a form or list."""
+    card = QFrame()
+    card.setObjectName("settingsCard")
+    return card
+
+
+def _subtle_label(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("settingsSubtle")
+    label.setWordWrap(True)
+    return label
+
+
+def _button_row(*buttons, primary=None) -> QHBoxLayout:
+    """Equal-width, 34px-tall button row; ``primary`` gets the accent fill."""
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(8)
+    for btn in buttons:
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        btn.setFixedHeight(34)
+        btn.setMinimumWidth(0)
+        if btn is primary:
+            btn.setObjectName("primaryButton")
+        row.addWidget(btn, 1)
+    return row
+
+
+def _icon_button(svg_name: str, color, tooltip: str) -> QPushButton:
+    btn = QPushButton()
+    btn.setObjectName("iconButton")
+    btn.setIcon(colored_svg_icon(resource_path(f"assets/images/{svg_name}"), QColor(color), 14))
+    btn.setIconSize(QSize(14, 14))
+    btn.setToolTip(tooltip)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    return btn
+
+
+class _EmptyHint(QObject):
+    """Centered "nothing here" text over an empty table; follows the viewport size."""
+
+    def __init__(self, table: QTableWidget, text: str):
+        super().__init__(table)
+        self._table = table
+        self._label = QLabel(text, table.viewport())
+        self._label.setObjectName("settingsSubtle")
+        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        model = table.model()
+        for sig in (model.rowsInserted, model.rowsRemoved, model.modelReset):
+            sig.connect(self.sync)
+        table.viewport().installEventFilter(self)
+        self.sync()
+
+    def eventFilter(self, obj, event):
+        if event.type() == event.Type.Resize:
+            self.sync()
+        return False
+
+    def sync(self, *_):
+        try:
+            self._label.setGeometry(self._table.viewport().rect())
+            self._label.setVisible(self._table.rowCount() == 0)
+        except RuntimeError:  # table already destroyed (model signals during teardown)
+            pass
+
+
+def _style_card_table(table: QTableWidget, empty_text: str) -> None:
+    """Card look for a settings list: border, alternating 40px rows, empty-state text."""
+    table.setObjectName("settingsCard")
+    table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
+    table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    table.verticalHeader().setDefaultSectionSize(40)
+    table.verticalHeader().setMinimumSectionSize(40)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table._empty_hint = _EmptyHint(table, empty_text)
+
+
 class SettingsDialog(QDialog):
     settings_updated = pyqtSignal()
+    NARROW_WIDTH = 700  # below this the sidebar collapses into a page picker
 
     def __init__(self, settings_obj):
         super().__init__()
+        self.setObjectName("settingsDialog")
         self.setWindowTitle("Settings")
-        self.setGeometry(100, 100, 800, 500)
+        self.resize(960, 620)
+        self.setMinimumSize(480, 460)
+        self.setSizeGripEnabled(True)
+        self.setStyleSheet(settings_dialog_stylesheet())
         self.settings_obj = settings_obj
-        
-        main_layout = QHBoxLayout(self)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Title bar
+        title_bar = QWidget()
+        title_bar.setObjectName("settingsTitleBar")
+        title_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        title_bar.setFixedHeight(52)
+        title_row = QHBoxLayout(title_bar)
+        title_row.setContentsMargins(18, 0, 8, 0)
+        title_row.setSpacing(10)
+        gear = QLabel()
+        gear.setPixmap(banner_icon(resource_path("assets/images/gear-fill.svg"), 18).pixmap(18, 18))
+        title_row.addWidget(gear)
+        title = QLabel("Settings")
+        title.setObjectName("settingsTitle")
+        title_row.addWidget(title, 1)
+        close_btn = QPushButton()
+        close_btn.setObjectName("settingsClose")
+        close_btn.setIcon(banner_icon(resource_path("assets/images/x-lg.svg"), 14))
+        close_btn.setToolTip("Close")
+        close_btn.clicked.connect(self.close)
+        title_row.addWidget(close_btn)
+        root.addWidget(title_bar)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        root.addLayout(body, 1)
 
         # Left: category list
         self.category_list = QListWidget()
-        self.category_list.addItem("Drone Settings")
-        self.category_list.addItem("Past Experiments")
-        self.category_list.addItem("Confidence Threshold")
-        self.category_list.addItem("Detection Labels")
-        self.category_list.addItem("Cloud Features")
-        self.category_list.addItem("Accessibility")
-        self.category_list.addItem("Playback Settings")
-        self.category_list.setFixedWidth(150)
+        self.category_list.setObjectName("settingsSidebar")
+        for name, _ in SETTINGS_PAGES:
+            self.category_list.addItem(name)
+        self.category_list.setFixedWidth(210)
         self.category_list.currentRowChanged.connect(self.switch_category)
-        main_layout.addWidget(self.category_list)
+        body.addWidget(self.category_list)
 
-        # Right: stacked settings pages
+        # Right: heading, subtitle and the stacked settings pages
+        content = QVBoxLayout()
+        content.setContentsMargins(20, 18, 20, 20)
+        content.setSpacing(14)
+        body.addLayout(content, 1)
+
+        self.page_picker = QComboBox()
+        self.page_picker.setObjectName("settingsPagePicker")
+        self.page_picker.addItems([name for name, _ in SETTINGS_PAGES])
+        self.page_picker.currentIndexChanged.connect(self.category_list.setCurrentRow)
+        self.page_picker.hide()
+        content.addWidget(self.page_picker)
+
+        heading = QVBoxLayout()
+        heading.setSpacing(4)
+        self.page_title = QLabel()
+        self.page_title.setObjectName("settingsPageTitle")
+        self.page_subtitle = _subtle_label("")
+        heading.addWidget(self.page_title)
+        heading.addWidget(self.page_subtitle)
+        content.addLayout(heading)
+
         self.pages = QStackedWidget()
         self.drone_settings_page = DroneSettingsPage(self.settings_obj, self)
         self.historical_settings_page = HistoricalExperimentsPage()
@@ -453,21 +605,59 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(self.cloud_feature_page)
         self.pages.addWidget(self.accessibility_page)
         self.pages.addWidget(self.playback_settings_page)
-
-        main_layout.addWidget(self.pages)
-        self.setLayout(main_layout)
+        content.addWidget(self.pages, 1)
 
         self.category_list.setCurrentRow(0)
+        self._apply_width_mode()
 
     def switch_category(self, index):
+        if index < 0:
+            return
         self.pages.setCurrentIndex(index)
+        title, subtitle = SETTINGS_PAGES[index]
+        self.page_title.setText(title)
+        self.page_subtitle.setText(subtitle)
+        for row in range(self.category_list.count()):
+            item = self.category_list.item(row)
+            font = item.font()
+            font.setBold(row == index)
+            item.setFont(font)
+        if self.page_picker.currentIndex() != index:
+            self.page_picker.blockSignals(True)
+            self.page_picker.setCurrentIndex(index)
+            self.page_picker.blockSignals(False)
         if self.pages.currentWidget() in (self.cloud_feature_page, self.historical_settings_page):
             self.pages.currentWidget().populate_experiment_table()
+
+    def _apply_width_mode(self):
+        if not hasattr(self, "accessibility_page"):  # resize can arrive mid-construction
+            return
+        narrow = self.width() < self.NARROW_WIDTH
+        self.category_list.setVisible(not narrow)
+        self.page_picker.setVisible(narrow)
+        self.page_title.setVisible(not narrow)  # the picker already names the page
+        self.accessibility_page.set_compact(narrow)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_width_mode()
 
     def closeEvent(self, event):
         self.drone_settings_page.save_settings()
         self.settings_updated.emit()  # 🚀 Notify parent to refresh drone list
         super().closeEvent(event)
+
+
+class _DoubleClickRow(QWidget):
+    """Resolution row that opens the edit dialog on double-click."""
+
+    def __init__(self, on_double_click, parent=None):
+        super().__init__(parent)
+        self._on_double_click = on_double_click
+
+    def mouseDoubleClickEvent(self, event):
+        self._on_double_click()
+
 
 class DroneSettingsPage(QWidget):
     def __init__(self, settings_obj, parent=None):
@@ -476,122 +666,129 @@ class DroneSettingsPage(QWidget):
         self.settings = {}
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
-        self.tree = QTreeWidget()
-        self.tree.setColumnCount(2)
-        self.tree.setHeaderLabels(["Drones", ""])
-        layout.addWidget(self.tree)
+        # Drones grouped with their resolutions, inside a scrolling card.
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("settingsCard")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.drone_list = QWidget()
+        self.drone_list.setObjectName("droneList")
+        self.drone_list.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.drone_list_layout = QVBoxLayout(self.drone_list)
+        self.drone_list_layout.setContentsMargins(1, 1, 1, 1)
+        self.drone_list_layout.setSpacing(0)
+        self.scroll.setWidget(self.drone_list)
+        layout.addWidget(self.scroll, 1)
 
-        # Buttons
-        button_layout = QHBoxLayout()
-        self.edit_button = QPushButton("Edit")
-        self.edit_button.setEnabled(False)
-        self.edit_button.clicked.connect(self.edit_button_state)
-
-        self.new_drone_button = QPushButton("Add New Drone") 
+        self.new_drone_button = QPushButton("Add New Drone")
         self.new_drone_button.clicked.connect(self.add_new_drone)
+        reset_button = QPushButton("Reset to Default")
+        reset_button.clicked.connect(self.reset_to_default)
+        layout.addLayout(_button_row(self.new_drone_button, reset_button, primary=self.new_drone_button))
 
-        self.delete_button = QPushButton("Delete Drone")
-        self.delete_button.setEnabled(False)
-        self.delete_button.clicked.connect(self.delete_drone)
-
-        button_layout.addWidget(self.edit_button)
-        button_layout.addWidget(self.new_drone_button)
-        button_layout.addWidget(self.delete_button)
-        layout.addLayout(button_layout)
-
-        # Initialize tree and signals
         self.load_settings()
-        self.tree.itemClicked.connect(self.enable_action_buttons)
 
     def load_settings(self):
-        default_drones = {
-            "Mavic 2 Pro": {
-                "Resolution": {
-                    "(2688, 1512)": math.radians(73)
-                }
-            },
-            "Air 2S": {
-                "Resolution": {
-                    "(2688, 1512)": math.radians(63.5),
-                    "(5472, 3078)": math.radians(82.9)
-                }
-            }
-        }
-
         value = self.settings_obj.value("drone_settings")
         if not value:
-            self.settings_obj.setValue("drone_settings", json.dumps(default_drones))
+            self.settings_obj.setValue("drone_settings", json.dumps(DEFAULT_DRONE_SETTINGS))
             value = self.settings_obj.value("drone_settings")
         self.settings = json.loads(value)
 
         self.populate_tree()
 
     def populate_tree(self):
-        self.tree.clear()
-        for drone_name, drone_settings in self.settings.items():
-            drone_item = QTreeWidgetItem([drone_name])
-            self.tree.addTopLevelItem(drone_item)
+        """Rebuild the grouped drone/resolution list from ``self.settings``."""
+        while self.drone_list_layout.count():
+            child = self.drone_list_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
 
-            for resolution, fov in drone_settings["Resolution"].items():
-                width, height = eval(resolution)
-                resolution_label = f"{width}x{height}"
-                resolution_item = QTreeWidgetItem([resolution_label])
-                drone_item.addChild(resolution_item)
+        colors = settings_colors()
+        mono = QFont("Menlo")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
 
-                fov_item = QTreeWidgetItem(["FOV (radians):", f"{fov:.5f}"])
-                resolution_item.addChild(fov_item)
+        if not self.settings:
+            empty = _subtle_label("No drones configured")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setMinimumHeight(120)
+            self.drone_list_layout.addWidget(empty)
 
-        self.tree.expandAll()
-        self.tree.resizeColumnToContents(0)
-        self.tree.resizeColumnToContents(1)
+        for i, (drone_name, drone_settings) in enumerate(self.settings.items()):
+            if i > 0:
+                divider = QFrame()
+                divider.setObjectName("settingsDivider")
+                divider.setFixedHeight(1)
+                self.drone_list_layout.addWidget(divider)
 
-        self.edit_button.setEnabled(False)
-        self.delete_button.setEnabled(False)
+            resolutions = drone_settings.get("Resolution", {})
+            header = QWidget()
+            header.setFixedHeight(46)
+            header_row = QHBoxLayout(header)
+            header_row.setContentsMargins(14, 0, 8, 0)
+            header_row.setSpacing(8)
+            name_label = QLabel(drone_name)
+            name_font = name_label.font()
+            name_font.setBold(True)
+            name_font.setPixelSize(15)
+            name_label.setFont(name_font)
+            header_row.addWidget(name_label)
+            count = len(resolutions)
+            count_label = _subtle_label(f"{count} resolution{'' if count == 1 else 's'}")
+            count_label.setWordWrap(False)
+            header_row.addWidget(count_label, 1)
+            add_res = QPushButton("Add Resolution")
+            add_res.setObjectName("flatButton")
+            add_res.clicked.connect(lambda _=False, d=drone_name: self.add_resolution(d))
+            header_row.addWidget(add_res)
+            delete = QPushButton("Delete Drone")
+            delete.setObjectName("flatDanger")
+            delete.clicked.connect(lambda _=False, d=drone_name: self.delete_drone(d))
+            header_row.addWidget(delete)
+            self.drone_list_layout.addWidget(header)
 
-    def enable_action_buttons(self):
-        item = self.tree.currentItem()
-        if not item:
-            self.edit_button.setEnabled(False)
-            self.delete_button.setEnabled(False)
-            return
+            for resolution, fov in resolutions.items():
+                width, height = (int(v) for v in resolution.strip("()").split(","))
+                row = _DoubleClickRow(lambda d=drone_name, w=width, h=height: self.edit_resolution(d, w, h))
+                row.setObjectName("droneResolutionRow")
+                row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+                row.setFixedHeight(38)
+                row.setToolTip("Double-click to edit")
+                res_row = QHBoxLayout(row)
+                res_row.setContentsMargins(34, 0, 8, 0)
+                res_row.setSpacing(8)
+                res_label = QLabel(f"{width} × {height}")
+                res_label.setFont(mono)
+                res_label.setMinimumWidth(110)
+                res_row.addWidget(res_label)
+                fov_label = _subtle_label(f"FOV {fov:.6f} rad  ·  {math.degrees(fov):.1f}°")
+                fov_label.setWordWrap(False)
+                fov_label.setMinimumWidth(0)
+                fov_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                res_row.addWidget(fov_label, 1)
+                edit_btn = _icon_button("pencil-fill.svg", theme_icon_color(), "Edit resolution")
+                edit_btn.clicked.connect(lambda _=False, d=drone_name, w=width, h=height: self.edit_resolution(d, w, h))
+                res_row.addWidget(edit_btn)
+                del_btn = _icon_button("trash-fill.svg", colors["danger"], "Delete resolution")
+                del_btn.clicked.connect(lambda _=False, d=drone_name, w=width, h=height: self.delete_resolution(d, w, h))
+                res_row.addWidget(del_btn)
+                self.drone_list_layout.addWidget(row)
 
-        parent = item.parent()
-        grandparent = parent.parent() if parent else None
+        self.drone_list_layout.addStretch(1)
 
-        is_resolution = parent is not None and grandparent is None
-        is_fov = parent is not None and grandparent is not None
-        self.edit_button.setEnabled(is_resolution or is_fov)
-        self.delete_button.setEnabled(parent is None)
-
-    def edit_button_state(self):
-        item = self.tree.currentItem()
-        if not item:
-            return
-
-        parent = item.parent()
-        grandparent = parent.parent() if parent else None
-
-        if parent and grandparent is None:
-            drone_name = parent.text(0)
-            width_str, height_str = item.text(0).split("x")
-            key = f"({width_str.strip()}, {height_str.strip()})"
-            current_fov_rad = self.settings[drone_name]["Resolution"][key]
-
-        elif parent and grandparent:
-            drone_name = grandparent.text(0)
-            width_str, height_str = parent.text(0).split("x")
-            key = f"({width_str.strip()}, {height_str.strip()})"
-            current_fov_rad = self.settings[drone_name]["Resolution"][key]
-        else:
-            return
+    def edit_resolution(self, drone_name, width, height):
+        width_str, height_str = str(width), str(height)
+        key = f"({width_str}, {height_str})"
+        current_fov_rad = self.settings[drone_name]["Resolution"][key]
 
         dialog = EditDroneDialog(drone_name, width_str, height_str, current_fov_rad, self)
 
         # Connect delete signal
         def on_resolution_deleted():
             res_dict = self.settings[drone_name]["Resolution"]
-            key = f"({width_str.strip()}, {height_str.strip()})"
             if key in res_dict:
                 del res_dict[key]
 
@@ -624,11 +821,10 @@ class DroneSettingsPage(QWidget):
                 return
 
             res_dict = self.settings[drone_name]["Resolution"]
-            old_key = f"({width_str.strip()}, {height_str.strip()})"
             new_key = f"({new_width}, {new_height})"
 
-            if old_key != new_key:
-                res_dict.pop(old_key, None)
+            if key != new_key:
+                res_dict.pop(key, None)
 
             res_dict[new_key] = new_fov_rad
             self.save_settings()
@@ -636,9 +832,23 @@ class DroneSettingsPage(QWidget):
         elif result == 2:  # Custom dialog code for "Delete Resolution"
             return  # Deletion already handled via signal
 
+    def delete_resolution(self, drone_name, width, height):
+        reply = QMessageBox.question(
+            self,
+            "Confirm Delete",
+            f"Delete the {width} × {height} resolution from '{drone_name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        res_dict = self.settings.get(drone_name, {}).get("Resolution", {})
+        res_dict.pop(f"({width}, {height})", None)
+        # A drone with no resolutions left is removed entirely (same as the edit dialog).
+        if not res_dict:
+            self.settings.pop(drone_name, None)
+        self.save_settings()
 
-    def add_new_drone(self):
-        dialog = NewDroneDialog(self)
+    def _add_entry(self, dialog):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -651,13 +861,13 @@ class DroneSettingsPage(QWidget):
         # closeEvent save_settings() doesn't write the stale dict back over it.
         self.load_settings()
 
-    def delete_drone(self):
-        item = self.tree.currentItem()
-        if not item:
-            return
+    def add_new_drone(self):
+        self._add_entry(NewDroneDialog(self))
 
-        drone_name = item.text(0)
+    def add_resolution(self, drone_name):
+        self._add_entry(NewDroneDialog(self, drone_name=drone_name))
 
+    def delete_drone(self, drone_name):
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
@@ -669,6 +879,19 @@ class DroneSettingsPage(QWidget):
             if drone_name in self.settings:
                 del self.settings[drone_name]
                 self.save_settings()
+
+    def reset_to_default(self):
+        reply = QMessageBox.question(
+            self,
+            "Reset Drone Settings",
+            "Replace all drones and resolutions with the defaults? This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.settings = json.loads(json.dumps(DEFAULT_DRONE_SETTINGS))
+        self.save_settings()
 
     def save_settings(self):
         self.settings_obj.setValue("drone_settings", json.dumps(self.settings))
@@ -732,11 +955,13 @@ class EditDroneDialog(QDialog):
             self.done(2)  # Custom dialog code for delete
 
 class NewDroneDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, drone_name=None):
         super().__init__(parent)
-        self.setWindowTitle("Add New Drone")
+        # With a drone_name this adds a resolution to that drone (name locked).
+        self.setWindowTitle(f"Add Resolution to {drone_name}" if drone_name else "Add New Drone")
 
-        self.name_input = QLineEdit()
+        self.name_input = QLineEdit(drone_name or "")
+        self.name_input.setReadOnly(bool(drone_name))
         self.resolution_width_input = QLineEdit()
         self.resolution_height_input = QLineEdit()
         self.fov_input = QLineEdit()
@@ -767,8 +992,9 @@ class HistoricalExperimentsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         if type(self) == HistoricalExperimentsPage:
-            # Setup Layout
             layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(12)
 
             self.checked = set()
             self.export_sharks_only = QCheckBox("Export only sharks to CSV")
@@ -777,48 +1003,27 @@ class HistoricalExperimentsPage(QWidget):
             self.historical_experiments_settings.verticalHeader().setVisible(False)
             self.historical_experiments_settings.horizontalHeader().setVisible(False)
             self.historical_experiments_settings.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+            _style_card_table(self.historical_experiments_settings, "No experiments yet")
 
             # Allow the table to expand vertically to fill available space
             self.historical_experiments_settings.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            self.historical_experiments_settings.setMinimumHeight(200)
+            self.historical_experiments_settings.setMinimumHeight(160)
 
             self.populate_experiment_table()
 
-            experiment_table = QVBoxLayout()
-            experiment_table.addWidget(QLabel("Past Experiments"))
-            experiment_table.addWidget(self.historical_experiments_settings)
-            experiment_table.addWidget(self.export_sharks_only)
-
-            experiment_buttons = QHBoxLayout()
-            experiment_buttons.setContentsMargins(0, 0, 0, 0)
-            experiment_buttons.setSpacing(8)
+            layout.addWidget(self.historical_experiments_settings, 1)
+            layout.addWidget(self.export_sharks_only)
 
             export_selected = QPushButton("Export Selected Results")
             deleted_selected = QPushButton("Delete Selected Results")
-            # upload_selected = QPushButton("Upload Selected Results to Cloud")
             select_all = QPushButton("Select All")
-
-            # Make buttons expand horizontally and share space equally
-            for btn in (export_selected, deleted_selected, select_all):
-                btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
             export_selected.clicked.connect(self.on_export)
             deleted_selected.clicked.connect(self.on_delete)
-            # upload_selected.clicked.connect(self.on_upload)
             select_all.clicked.connect(self.on_select_all)
 
-            experiment_buttons.addWidget(select_all)
-            experiment_buttons.addWidget(export_selected)
-            experiment_buttons.addWidget(deleted_selected)
-            # experiment_buttons.addWidget(upload_selected)
+            layout.addLayout(_button_row(select_all, export_selected, deleted_selected, primary=export_selected))
 
-            experiment_table.addLayout(experiment_buttons)
-
-            layout.addLayout(experiment_table)
-            # Give the experiment_table (index 0) a stretch so the table area grows vertically
-            layout.setStretch(0, 1)
-            layout.addStretch(0)
-    
     def find_checked_boxes(self):
         checked = set()
         for r in range(self.historical_experiments_settings.rowCount()):
@@ -964,7 +1169,7 @@ class HistoricalExperimentsPage(QWidget):
             if validate_experiment_date(experiment) and validate_experiment_folder(Path(experiments_root) / experiment):
                 # First Column: Checkbox
                 checkbox = QCheckBox()
-                checkbox.setStyleSheet("margin-left:9%; margin-right:2.5%;")
+                checkbox.setStyleSheet("margin-left: 10px; margin-right: 4px;")
 
                 # Second Column: Experiments
                 row_position = self.historical_experiments_settings.rowCount()
@@ -1019,13 +1224,9 @@ class ConfidencePage(QWidget):
         self.confidence_threshold = self.settings_obj.value("confidence_threshold")
         self.min_frames = self.settings_obj.value("min_frames")
 
-        form_layout = QGridLayout(self)
-
-        # Tighten spacing and margins
-        form_layout.setContentsMargins(10, 10, 10, 10)  # (left, top, right, bottom)
-        form_layout.setVerticalSpacing(4)
-        form_layout.setHorizontalSpacing(6)
-        form_layout.setAlignment(Qt.AlignmentFlag.AlignTop)  # Align the layout to the top
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
         # Input fields
         self.confidence_input = QLineEdit(self.confidence_threshold)
@@ -1034,23 +1235,28 @@ class ConfidencePage(QWidget):
         self.min_frames_input = QLineEdit(str(self.min_frames))
         self.min_frames_input.setValidator(QIntValidator(1, 10000))
 
-        # Buttons
-        save_btn = QPushButton("Save")
-        reset_btn = QPushButton("Reset to Default")
-
-        save_btn.clicked.connect(self.on_save)
-        reset_btn.clicked.connect(self.on_reset)
-
-        # Add widgets
-        form_layout.addWidget(QLabel("Enter Confidence Threshold:"), 0, 0)
+        card = _settings_card()
+        form_layout = QGridLayout(card)
+        form_layout.setContentsMargins(16, 16, 16, 16)
+        form_layout.setHorizontalSpacing(12)
+        form_layout.setVerticalSpacing(10)
+        form_layout.setColumnStretch(1, 1)
+        form_layout.addWidget(QLabel("Confidence Threshold:"), 0, 0)
         form_layout.addWidget(self.confidence_input, 0, 1)
         form_layout.addWidget(QLabel("Minimum Frames:"), 1, 0)
         form_layout.addWidget(self.min_frames_input, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
+        layout.addWidget(card)
+        layout.addWidget(_subtle_label(
+            "Tracks need an average confidence above the threshold and at least the minimum "
+            "number of detections to count as a shark."))
+        layout.addStretch(1)
 
-        # Optional: shrink to fit contents
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        # Buttons
+        save_btn = QPushButton("Save")
+        reset_btn = QPushButton("Reset to Default")
+        save_btn.clicked.connect(self.on_save)
+        reset_btn.clicked.connect(self.on_reset)
+        layout.addLayout(_button_row(reset_btn, save_btn, primary=save_btn))
 
     def on_save(self):
         conf_text = self.confidence_input.text().strip()
@@ -1095,22 +1301,8 @@ class PlaybackSettingsPage(QWidget):
         self.playback_min_frames = self.settings_obj.value("playback_min_frames", "5")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        description = QLabel(
-            "Minimum frame count for playback: animations with fewer frames than this value "
-            "display a single center frame instead of playing, to avoid jittery playback.\n\n"
-            "Default speed is the playback rate the Review screen starts at. Detection clips "
-            "are built from sparsely sampled frames, so they replay much faster than real "
-            "time — 0.5x gives you longer to judge each detection."
-        )
-        description.setWordWrap(True)
-        layout.addWidget(description)
-
-        form_layout = QGridLayout()
-        form_layout.setVerticalSpacing(4)
-        form_layout.setHorizontalSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
         self.playback_min_frames_input = QLineEdit(str(self.playback_min_frames))
         self.playback_min_frames_input.setValidator(QIntValidator(1, 10000))
@@ -1120,20 +1312,30 @@ class PlaybackSettingsPage(QWidget):
             self.playback_speed_combo.addItem(f"{multiplier:g}x", multiplier)
         self._select_speed(self.settings_obj.value("playback_speed", str(DEFAULT_PLAYBACK_SPEED)))
 
-        save_btn = QPushButton("Save")
-        reset_btn = QPushButton("Reset to Default")
-        save_btn.clicked.connect(self.on_save)
-        reset_btn.clicked.connect(self.on_reset)
-
+        card = _settings_card()
+        form_layout = QGridLayout(card)
+        form_layout.setContentsMargins(16, 16, 16, 16)
+        form_layout.setHorizontalSpacing(12)
+        form_layout.setVerticalSpacing(10)
+        form_layout.setColumnStretch(1, 1)
         form_layout.addWidget(QLabel("Minimum Frames:"), 0, 0)
         form_layout.addWidget(self.playback_min_frames_input, 0, 1)
         form_layout.addWidget(QLabel("Default Speed:"), 1, 0)
         form_layout.addWidget(self.playback_speed_combo, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
-        layout.addLayout(form_layout)
+        layout.addWidget(card)
 
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        layout.addWidget(_subtle_label(
+            "Clips with fewer frames than the minimum show a single center frame instead of "
+            "playing, to avoid jittery playback. Review clips are built from sparsely sampled "
+            "frames, so 1x already plays faster than real time; 0.5x gives reviewers more "
+            "time per detection."))
+        layout.addStretch(1)
+
+        save_btn = QPushButton("Save")
+        reset_btn = QPushButton("Reset to Default")
+        save_btn.clicked.connect(self.on_save)
+        reset_btn.clicked.connect(self.on_reset)
+        layout.addLayout(_button_row(reset_btn, save_btn, primary=save_btn))
 
     def _select_speed(self, value):
         try:
@@ -1175,34 +1377,36 @@ class DetectionLabelsPage(QWidget):
         self.settings_obj = settings_obj
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-
-        layout.addWidget(QLabel("Available Labels"))
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
         self.label_table = QTableWidget()
-        self.label_table.setShowGrid(False)
         self.label_table.verticalHeader().setVisible(False)
         self.label_table.horizontalHeader().setVisible(False)
         self.label_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.label_table.setColumnCount(2)
         self.label_table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.label_table.setMinimumHeight(200)
+        self.label_table.setMinimumHeight(160)
+        _style_card_table(self.label_table, "No labels")
         layout.addWidget(self.label_table, 1)
 
         add_row = QHBoxLayout()
+        add_row.setSpacing(8)
         self.new_label_input = QLineEdit()
         self.new_label_input.setPlaceholderText("New label name")
+        self.new_label_input.setFixedHeight(34)
         add_btn = QPushButton("Add")
+        add_btn.setObjectName("primaryButton")
+        add_btn.setFixedSize(100, 34)
         add_btn.clicked.connect(self.add_label)
         self.new_label_input.returnPressed.connect(self.add_label)
-        add_row.addWidget(self.new_label_input)
+        add_row.addWidget(self.new_label_input, 1)
         add_row.addWidget(add_btn)
         layout.addLayout(add_row)
 
         reset_btn = QPushButton("Reset to Default")
         reset_btn.clicked.connect(self.reset_to_default)
-        layout.addWidget(reset_btn)
+        layout.addLayout(_button_row(reset_btn))
 
         self.refresh_list()
 
@@ -1221,11 +1425,9 @@ class DetectionLabelsPage(QWidget):
         item.setFlags(Qt.ItemFlag.ItemIsEnabled)
         self.label_table.setItem(row_position, 0, item)
 
-        delete_btn = QPushButton("")
         # x-lg.svg is fill="currentColor", which QSvgRenderer resolves to black — tint it
         # so the glyph stays visible in dark mode.
-        delete_btn.setIcon(colored_svg_icon(resource_path("assets/images/x-lg.svg"), theme_icon_color()))
-        delete_btn.setStyleSheet(FLAT_ICON_BUTTON)
+        delete_btn = _icon_button("x-lg.svg", theme_icon_color(), "Remove label")
         delete_btn.clicked.connect(self.delete_label_row)
         self.label_table.setCellWidget(row_position, 1, delete_btn)
 
@@ -1310,69 +1512,81 @@ class AccessibilityPage(QWidget):
         self.text_thickness = int(self.settings_obj.value("text_thickness", "2"))
         self.text_scale = float(self.settings_obj.value("text_scale", "2.0"))
 
-        outer_layout = QHBoxLayout(self)
-        outer_layout.setContentsMargins(10, 10, 10, 10)
-        outer_layout.setSpacing(16)
-        outer_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
 
-        form_layout = QGridLayout()
+        # Form card beside the preview; set_compact() stacks them when the dialog is narrow.
+        self._top = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._top.setSpacing(16)
+        layout.addLayout(self._top)
+
+        self.form_card = _settings_card()
+        self.form_card.setFixedWidth(320)
+        form_layout = QGridLayout(self.form_card)
+        form_layout.setContentsMargins(16, 16, 16, 16)
         form_layout.setVerticalSpacing(10)
-        form_layout.setHorizontalSpacing(6)
-        form_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        form_layout.setHorizontalSpacing(12)
+        form_layout.setColumnStretch(1, 1)
 
         # Color picker for annotation color
-        color_label = QLabel("Annotation Color (RGB):")
         self.color_button = QPushButton()
-        self.color_button.setFixedSize(80, 30)
+        self.color_button.setFixedSize(48, 26)
+        self.color_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.color_button.setToolTip("Choose annotation color")
+        self.color_rgb_label = _subtle_label("")
+        self.color_rgb_label.setWordWrap(False)
         self.update_color_button()
         self.color_button.clicked.connect(self.pick_color)
-        form_layout.addWidget(color_label, 0, 0)
-        form_layout.addWidget(self.color_button, 0, 1)
+        color_row = QHBoxLayout()
+        color_row.setSpacing(8)
+        color_row.addWidget(self.color_button)
+        color_row.addWidget(self.color_rgb_label, 1)
+        form_layout.addWidget(QLabel("Annotation Color:"), 0, 0)
+        form_layout.addLayout(color_row, 0, 1)
 
         # Box thickness
-        box_thickness_label = QLabel("Box Thickness:")
         self.box_thickness_input = QLineEdit(str(self.box_thickness))
         self.box_thickness_input.setValidator(QIntValidator(1, 20))
-        form_layout.addWidget(box_thickness_label, 1, 0)
+        form_layout.addWidget(QLabel("Box Thickness:"), 1, 0)
         form_layout.addWidget(self.box_thickness_input, 1, 1)
 
         # Text thickness
-        text_thickness_label = QLabel("Text Thickness:")
         self.text_thickness_input = QLineEdit(str(self.text_thickness))
         self.text_thickness_input.setValidator(QIntValidator(1, 20))
-        form_layout.addWidget(text_thickness_label, 2, 0)
+        form_layout.addWidget(QLabel("Text Thickness:"), 2, 0)
         form_layout.addWidget(self.text_thickness_input, 2, 1)
 
         # Text scale
-        text_scale_label = QLabel("Text Scale:")
         self.text_scale_input = QLineEdit(str(self.text_scale))
         self.text_scale_input.setValidator(QDoubleValidator(0.1, 10.0, 1))
-        form_layout.addWidget(text_scale_label, 3, 0)
+        form_layout.addWidget(QLabel("Text Scale:"), 3, 0)
         form_layout.addWidget(self.text_scale_input, 3, 1)
-
-        # Buttons
-        save_btn = QPushButton("Save")
-        reset_btn = QPushButton("Reset to Default")
-
-        save_btn.clicked.connect(self.on_save)
-        reset_btn.clicked.connect(self.on_reset)
-
-        form_layout.addWidget(reset_btn, 4, 0)
-        form_layout.addWidget(save_btn, 4, 1)
-        outer_layout.addLayout(form_layout)
+        self._top.addWidget(self.form_card, 0, Qt.AlignmentFlag.AlignTop)
 
         # Live preview so the numeric fields stop being a guessing game — it is drawn
         # with the same cv2 calls the clip exporter uses, so what you see here is what
         # lands on the exported frames.
         preview_column = QVBoxLayout()
-        preview_column.setSpacing(4)
+        preview_column.setSpacing(6)
         preview_column.setAlignment(Qt.AlignmentFlag.AlignTop)
         preview_caption = QLabel("Preview")
+        caption_font = preview_caption.font()
+        caption_font.setBold(True)
+        preview_caption.setFont(caption_font)
         preview_column.addWidget(preview_caption)
         self.preview_label = QLabel()
         self.preview_label.setFixedSize(PREVIEW_DISPLAY_WIDTH, PREVIEW_DISPLAY_HEIGHT)
         preview_column.addWidget(self.preview_label)
-        outer_layout.addLayout(preview_column)
+        self._top.addLayout(preview_column, 1)
+        layout.addStretch(1)
+
+        # Buttons
+        save_btn = QPushButton("Save")
+        reset_btn = QPushButton("Reset to Default")
+        save_btn.clicked.connect(self.on_save)
+        reset_btn.clicked.connect(self.on_reset)
+        layout.addLayout(_button_row(reset_btn, save_btn, primary=save_btn))
 
         # Preview tracks the *unsaved* field values, so the effect is visible while typing.
         self.box_thickness_input.textChanged.connect(self.update_preview)
@@ -1380,7 +1594,15 @@ class AccessibilityPage(QWidget):
         self.text_scale_input.textChanged.connect(self.update_preview)
         self.update_preview()
 
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+    def set_compact(self, compact: bool):
+        """Stack the preview under the form (and let the form fill the width) when narrow."""
+        self._top.setDirection(QBoxLayout.Direction.TopToBottom if compact
+                               else QBoxLayout.Direction.LeftToRight)
+        if compact:
+            self.form_card.setMinimumWidth(0)
+            self.form_card.setMaximumWidth(16777215)
+        else:
+            self.form_card.setFixedWidth(320)
 
     def _current_preview_values(self):
         """Read the live field values, falling back to the last saved ones while a field
@@ -1416,8 +1638,11 @@ class AccessibilityPage(QWidget):
 
     def update_color_button(self):
         """Update the color button to show the current color"""
-        color = QColor(self.annotation_color[0], self.annotation_color[1], self.annotation_color[2])
-        self.color_button.setStyleSheet(f"background-color: rgb({self.annotation_color[0]}, {self.annotation_color[1]}, {self.annotation_color[2]});")
+        r, g, b = self.annotation_color
+        self.color_button.setStyleSheet(
+            f"QPushButton {{ background-color: rgb({r}, {g}, {b}); border: 1px solid #888;"
+            " border-radius: 4px; min-height: 0; padding: 0; }")
+        self.color_rgb_label.setText(f"{r}, {g}, {b}")
 
     def pick_color(self):
         """Open color picker dialog"""
@@ -1503,9 +1728,13 @@ class CloudUploadPage(HistoricalExperimentsPage):
 
         self.checked = set()
         
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
         # --- Cloud Info Disclaimer ---
-        cloud_info_disclaimer = QLabel("<i>Uploading via cloud will share selected experiments with the SharkEye development team</i>")
-        layout.addWidget(cloud_info_disclaimer)
+        layout.addWidget(_subtle_label(
+            "<i>Uploading shares the selected experiments with the SharkEye development team. "
+            "Images are downscaled to 1080p before upload.</i>"))
 
         # --- Auto-upload checkbox ---
         self.auto_upload_checkbox = QCheckBox("Enable automatic Cloud upload when saving")
@@ -1525,44 +1754,26 @@ class CloudUploadPage(HistoricalExperimentsPage):
         self.historical_experiments_settings.verticalHeader().setVisible(False)
         self.historical_experiments_settings.horizontalHeader().setVisible(False)
         self.historical_experiments_settings.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        _style_card_table(self.historical_experiments_settings, "No experiments yet")
 
         # Allow the table to expand vertically
         self.historical_experiments_settings.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self.historical_experiments_settings.setMinimumHeight(200)
+        self.historical_experiments_settings.setMinimumHeight(160)
 
         self.populate_experiment_table()
 
-        # --- Experiment layout ---
-        experiment_table = QVBoxLayout()
-        experiment_table.addWidget(QLabel("Past Experiments"))
-        experiment_table.addWidget(self.historical_experiments_settings)
-        experiment_table.addWidget(self.auto_upload_checkbox)
-        experiment_table.addWidget(self.check_updates_checkbox)
+        layout.addWidget(self.historical_experiments_settings, 1)
+        layout.addWidget(self.auto_upload_checkbox)
+        layout.addWidget(self.check_updates_checkbox)
 
         # --- Buttons ---
-        experiment_buttons = QHBoxLayout()
-        experiment_buttons.setContentsMargins(0, 0, 0, 0)
-        experiment_buttons.setSpacing(8)
-
         upload_selected = QPushButton("Upload Selected Results to Cloud")
         select_all = QPushButton("Select All")
-
-        upload_selected.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        select_all.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
         upload_selected.clicked.connect(self.on_upload)
         select_all.clicked.connect(self.on_select_all)
-
-        experiment_buttons.addWidget(select_all)
-        experiment_buttons.addWidget(upload_selected)
-
-        experiment_table.addLayout(experiment_buttons)
-
-        # --- Final layout assembly ---
-        layout.addLayout(experiment_table, 1)
-        experiment_table.setStretch(1, 1)
+        layout.addLayout(_button_row(select_all, upload_selected, primary=upload_selected))
 
     def _on_auto_upload_clicked(self, checked):
         if not checked:
@@ -2477,13 +2688,18 @@ def add_experiment_info(experiment_path: Path):
     Counts videos by unique video basenames in the masks folder, and sharks by number of mask images.
     """
     gif_dir = os.path.join(experiment_path, "tracking_gifs")
-    if not os.path.isdir(gif_dir):
+    frames_dir = os.path.join(experiment_path, "shark_frames")
+    if os.path.isdir(gif_dir):
+        tracks = [f for f in os.listdir(gif_dir) if f.lower().endswith((".mp4", ".gif"))]
+    elif os.path.isdir(frames_dir):
+        # Runs from the shared C++ pipeline (Qt/Flutter apps) keep only shark_frames/<stem>_<id>/.
+        tracks = [d for d in os.listdir(frames_dir) if os.path.isdir(os.path.join(frames_dir, d))]
+    else:
         return "(0 video, 0 sharks)"
 
-    gif_files = [f for f in os.listdir(gif_dir) if f.lower().endswith((".mp4", ".gif"))]
-    video_names = get_experiment_video_names(experiment_path)
+    video_names = get_experiment_video_names(Path(experiment_path))
     num_videos = len(video_names)
-    num_sharks = len(gif_files)
+    num_sharks = len(tracks)
     return f"({num_videos} video{'s' if num_videos != 1 else ''}, {num_sharks} detection{'s' if num_sharks != 1 else ''})"
 
 EXPERIMENT_NOTE_FILENAME = "experiment_note.txt"
@@ -2964,6 +3180,30 @@ class MainWindow(QMainWindow):
 
         # keep reference for tests/other code
         self.banner = banner_widget
+        self.resized.connect(self._update_banner_compact)
+        self._update_banner_compact()
+
+    # Below this width the labelled side groups run into the centred logo, so the banner
+    # drops to icon-only buttons (their tooltips still name them) — same as the Qt/Flutter apps.
+    BANNER_COMPACT_WIDTH = 1000
+
+    def _banner_buttons(self):
+        return (self.banner_left_button, self.banner_right_button,
+                self.banner_help_button, self.banner_report_button)
+
+    def _set_banner_label(self, button, text):
+        """Set a banner button's label, honouring the current compact mode."""
+        button.setProperty("fullText", text)
+        compact = self.banner.width() < self.BANNER_COMPACT_WIDTH if hasattr(self, "banner") else False
+        button.setText("" if compact else f" {text}")
+
+    def _update_banner_compact(self):
+        if not hasattr(self, "banner"):
+            return
+        compact = self.banner.width() < self.BANNER_COMPACT_WIDTH
+        for button in self._banner_buttons():
+            text = button.property("fullText") or ""
+            button.setText("" if compact else f" {text}")
 
     def _make_banner_button(self, text, icon_name, tooltip):
         """Build a labelled banner button (icon + text) on the fixed navy brand surface.
@@ -2972,6 +3212,7 @@ class MainWindow(QMainWindow):
         its name. Width follows the label instead of the old fixed 40x40.
         """
         button = QPushButton(f" {text}")
+        button.setProperty("fullText", text)
         button.setIcon(banner_icon(resource_path(f"assets/images/{icon_name}")))
         button.setMinimumHeight(32)
         button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
@@ -2998,7 +3239,7 @@ class MainWindow(QMainWindow):
 
         if review == True:
             # Review Window
-            self.banner_left_button.setText(" Home")
+            self._set_banner_label(self.banner_left_button, "Home")
             self.banner_left_button.setIcon(banner_icon(resource_path("assets/images/house-fill.svg")))
             self.banner_left_button.setToolTip("Go to Home")
             self.banner_left_button.clicked.connect(self.go_to_home)
@@ -3014,7 +3255,7 @@ class MainWindow(QMainWindow):
             self.banner_right_button.hide()
         else:
             # Home Screen
-            self.banner_left_button.setText(" Review Previous Experiments")
+            self._set_banner_label(self.banner_left_button, "Review Previous Experiments")
             self.banner_left_button.setIcon(banner_icon(resource_path("assets/images/clock-history.svg")))
             self.banner_left_button.setFlat(True)
             self.banner_left_button.setStyleSheet(BANNER_BUTTON)
@@ -3023,7 +3264,7 @@ class MainWindow(QMainWindow):
             self.banner_left_button.clicked.connect(lambda: setattr(self, "reviewing_history", True))
             self.banner_left_button.clicked.connect(self.go_to_review_history) # sets top widget as review
 
-            self.banner_right_button.setText(" Settings")
+            self._set_banner_label(self.banner_right_button, "Settings")
             self.banner_right_button.setIcon(banner_icon(resource_path("assets/images/gear-fill.svg")))
             self.banner_right_button.setEnabled(True)
             self.banner_right_button.setToolTip("Settings")
@@ -4397,6 +4638,15 @@ class MainWindow(QMainWindow):
         self.historical_items = QTableWidget()
         self.historical_items.setColumnCount(len(labels))
         self.historical_items.setMaximumHeight(120)
+        # Same clean table as the Qt/Flutter apps: no grid or row numbers, left-aligned columns.
+        self.historical_items.setShowGrid(False)
+        self.historical_items.verticalHeader().setVisible(False)
+        self.historical_items.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.historical_items.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        _hdr_font = self.historical_items.horizontalHeader().font()
+        _hdr_font.setBold(True)
+        self.historical_items.horizontalHeader().setFont(_hdr_font)
         self.historical_items.hide()
         self.historical_items.itemSelectionChanged.connect(self.show_historical_gif)
         self.historical_items.itemSelectionChanged.connect(self.set_current_label_combo)
@@ -5128,8 +5378,19 @@ class MainWindow(QMainWindow):
                 self.update_frame_elements()
                 QTimer.singleShot(0, self.update_frame_elements)
             else:
-                self.frame_player.clear()
-                self.frame_player.setText(f"Video not found:\n{mp4_name} or {gif_name}")
+                # Runs from the shared C++ pipeline (Qt/Flutter apps) write no clip, only the
+                # per-frame JPEGs in shark_frames/<stem>_<id>/ (Python names it <video.ext>_<id>).
+                # _load_clip_frames reads that sidecar when the clip itself is absent.
+                for base in (Path(video_basename).stem, video_basename):
+                    if (frames_dir / f"{base}_{track_id}").is_dir():
+                        self.frame_player.set_video(str(gif_dir / f"{base}_{track_id}.mp4"))
+                        self._apply_overlay_boxes(frames_dir, base, track_id)
+                        self.update_frame_elements()
+                        QTimer.singleShot(0, self.update_frame_elements)
+                        break
+                else:
+                    self.frame_player.clear()
+                    self.frame_player.setText(f"Video not found:\n{mp4_name} or {gif_name}")
 
     def _read_overlay_annotations(self, track_dir):
         """Return (boxes, longest_index) for a track's frame dir.
@@ -5229,8 +5490,9 @@ class MainWindow(QMainWindow):
             det_dir = exp_dir / "detection_results"
             gif_dir = exp_dir / "tracking_gifs"
 
-            if not (det_dir.exists() and gif_dir.exists()):
-                logger.error("Error")
+            # gif_dir is optional: C++-pipeline runs (Qt/Flutter apps) only write shark_frames/.
+            if not det_dir.exists():
+                logger.error(f"No detection_results/ in {exp_dir}")
 
             # each CSV can contain multiple tracks (rows) → iterate rows!
             for csv_name in os.listdir(det_dir):
@@ -5298,7 +5560,7 @@ class MainWindow(QMainWindow):
                                 self.historical_items.setCellWidget(row_position, col, combo)
                             else:
                                 cell = QTableWidgetItem(value)
-                                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                                cell.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                                 # Make cell selectable but not editable (prevents editing on double-click)
                                 cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
                                 if col == 4 and conf_longest < 0.65:
@@ -5329,8 +5591,6 @@ class MainWindow(QMainWindow):
             self.historical_items.resizeColumnsToContents()
             self.historical_items.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
             self.historical_items.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
             self.historical_items.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
 
             self.switch_detection_list(show_historical=True)
@@ -6207,9 +6467,11 @@ def _load_clip_frames(path):
     except OSError:
         names = []
     if names:
-        cap = cv2.VideoCapture(path)
-        clip_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
-        cap.release()
+        clip_count = 0
+        if os.path.exists(path):  # C++-pipeline runs have only the sidecar, no clip
+            cap = cv2.VideoCapture(path)
+            clip_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+            cap.release()
         if clip_count <= 0 or clip_count == len(names):
             blobs = []
             for n in names:

@@ -1326,7 +1326,7 @@ def setup_tutorial_tooltips(window) -> None:
     )
     attach(
         window.edit_frame_button,
-        "This button opens an editor allowing you to manually draw the line segment to be used for length estimation.",
+        "This button opens an editor where you click points along the shark, nose to tail, to measure its length manually.",
         press_next=True,
         enable_parent=False,
         position="top",

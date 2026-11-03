@@ -7,13 +7,14 @@ import math
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, Qt, QSettings, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QSettings, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QDoubleValidator,
     QKeySequence,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
     QShortcut,
@@ -43,6 +44,21 @@ logger = get_logger("sharkeye.editor")
 # Inset used by `_position_overlays` between content_rect and chrome panels.
 # Obstacle / HUD math must use this same value so margin strips match layout.
 OVERLAY_MARGIN = 8
+
+# Point-editing interaction (shared spec with the Qt and Flutter editors). All sizes are
+# logical screen pixels, independent of zoom.
+TAP_SLOP_PX = 8.0          # press→release movement below this is a click, above is a drag
+POINT_HIT_RADIUS_PX = 22.0  # how close a click must be to grab an existing point
+HANDLE_RADIUS_PX = 6.0
+SELECTED_HANDLE_RADIUS_PX = 9.0
+DELETE_BUTTON_RADIUS_PX = 9.0
+DELETE_BUTTON_OFFSET = QPointF(20.0, -20.0)  # × badge position relative to the selected point
+LOUPE_SIZE_PX = 120.0
+LOUPE_MAGNIFICATION = 3.0   # relative to the current on-screen scale
+EDITOR_HINT_TEXT = (
+    "Click along the shark from nose to tail to add points.\n"
+    "Drag a point to adjust it; click it to delete."
+)
 
 
 def _default_drone_settings() -> dict:
@@ -113,6 +129,9 @@ def _overlay_button_style() -> str:
         QPushButton:checked {
             background-color: rgba(40, 90, 140, 220);
         }
+        QPushButton:disabled {
+            color: rgba(255, 255, 255, 90);
+        }
         """
     return """
     QPushButton {
@@ -127,6 +146,9 @@ def _overlay_button_style() -> str:
     }
     QPushButton:checked {
         background-color: rgba(200, 220, 240, 220);
+    }
+    QPushButton:disabled {
+        color: rgba(74, 74, 74, 90);
     }
     """
 
@@ -297,7 +319,11 @@ def _min_shift_to_clear(
 
 
 class ZoomableFrameView(QWidget):
-    """Displays a frame with mouse-wheel zoom, drag-to-pan, and optional line drawing.
+    """Displays a frame with mouse-wheel zoom, drag-to-pan, and a point-based measuring line.
+
+    Click on empty image space appends a point to the end of the polyline (consecutive points
+    connect). Drag a point to move it; click a point to select it, then delete it with the ×
+    badge, Delete/Backspace, or right-click. Dragging empty space pans the (zoomed) frame.
 
     Image layout matches ``FramePlayer``: KeepAspectRatio, centered, with no black
     letterbox fill. Zoom/pan build on top of that fit.
@@ -305,7 +331,7 @@ class ZoomableFrameView(QWidget):
 
     line_changed = pyqtSignal(object)
     line_length_changed = pyqtSignal(object)
-    # (cursor_widget_pos: QPointF | None, length_px: float | None) while dragging a segment.
+    # (cursor_widget_pos: QPointF | None, length_px: float | None) while dragging a point.
     drawing_hud_changed = pyqtSignal(object, object)
     view_changed = pyqtSignal()
     resized = pyqtSignal()
@@ -317,17 +343,23 @@ class ZoomableFrameView(QWidget):
         self._zoom = 1.0
         self._pan_offset = QPointF(0.0, 0.0)
         self._points: list[QPoint] = []
-        self._preview_end: QPoint | None = None
-        self._drawing_mode = False
+        self._selected: int | None = None
+        self._undo_stack: list[list[QPoint]] = []
+        # Press/drag state: where the left button went down, which point (if any) it grabbed,
+        # and whether it has moved past TAP_SLOP_PX (turning the click into a drag).
+        self._press_pos: QPointF | None = None
+        self._press_index: int | None = None
+        self._moved = False
+        self._drag_snapshot: list[QPoint] | None = None
+        self._drag_widget_pos: QPointF | None = None
         self._panning = False
-        self._drawing_line = False
         self._last_mouse_pos = QPointF()
         self._line_color = QColor(255, 96, 31)
         self.setMinimumSize(0, 0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.CrossCursor)
 
     def load_image(self, image_path: str | Path) -> bool:
         return self.set_pixmap(QPixmap(str(image_path)))
@@ -338,7 +370,9 @@ class ZoomableFrameView(QWidget):
             return False
         self._pixmap = pixmap
         self._points = []
-        self._preview_end = None
+        self._selected = None
+        self._undo_stack = []
+        self._reset_press_state()
         self._fit_to_view()
         self.update()
         self.resized.emit()
@@ -348,21 +382,54 @@ class ZoomableFrameView(QWidget):
         self._line_color = QColor(color)
         self.update()
 
-    def set_drawing_mode(self, enabled: bool) -> None:
-        self._drawing_mode = enabled
-        self._drawing_line = False
-        self._preview_end = None
-        self.setCursor(
-            Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.OpenHandCursor
-        )
-        self._emit_drawing_hud(None)
-        self.update()
-
     def clear_line(self) -> None:
+        if self._points:
+            self._push_undo()
         self._points = []
-        self._preview_end = None
-        self._drawing_line = False
-        self.line_changed.emit(None)
+        self._selected = None
+        self._reset_press_state()
+        self._notify_points_changed()
+
+    def undo(self) -> None:
+        """Restore the point list from before the last add/move/delete/clear."""
+        if not self._undo_stack:
+            return
+        self._points = self._undo_stack.pop()
+        self._selected = None
+        self._reset_press_state()
+        self._notify_points_changed()
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def point_count(self) -> int:
+        return len(self._points)
+
+    def selected_index(self) -> int | None:
+        return self._selected
+
+    def delete_point(self, index: int) -> None:
+        """Remove one point; its neighbours join directly."""
+        if not 0 <= index < len(self._points):
+            return
+        self._push_undo()
+        del self._points[index]
+        self._selected = None
+        self._notify_points_changed()
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append([QPoint(point) for point in self._points])
+
+    def _reset_press_state(self) -> None:
+        self._press_pos = None
+        self._press_index = None
+        self._moved = False
+        self._drag_snapshot = None
+        self._drag_widget_pos = None
+        self._panning = False
+
+    def _notify_points_changed(self) -> None:
+        self.line_changed.emit(self.get_line())
         self._emit_line_length_changed()
         self._emit_drawing_hud(None)
         self.update()
@@ -380,7 +447,8 @@ class ZoomableFrameView(QWidget):
         return [QPoint(point) for point in self._points]
 
     def is_drawing_line(self) -> bool:
-        return self._drawing_line
+        """True while a point is being dragged (the HUD follows it instead of the end)."""
+        return self._drag_snapshot is not None and self._moved
 
     def last_endpoint_widget_pos(self) -> QPointF | None:
         """Widget coordinates of the last confirmed polyline vertex."""
@@ -389,11 +457,7 @@ class ZoomableFrameView(QWidget):
         return self._image_to_widget(self._points[-1])
 
     def _active_points(self) -> list[QPoint]:
-        """Confirmed vertices plus the live preview endpoint while drawing."""
-        points = list(self._points)
-        if self._drawing_line and self._preview_end is not None:
-            points.append(self._preview_end)
-        return points
+        return list(self._points)
 
     def get_active_line_length_pixels(self) -> float | None:
         """Return total polyline length in original-image pixels across all segments."""
@@ -431,7 +495,7 @@ class ZoomableFrameView(QWidget):
         self.line_length_changed.emit(self.get_active_line_length_pixels())
 
     def _emit_drawing_hud(self, cursor_pos: QPointF | None) -> None:
-        if cursor_pos is None or not self._drawing_line:
+        if cursor_pos is None or not self.is_drawing_line():
             self.drawing_hud_changed.emit(None, None)
             return
         self.drawing_hud_changed.emit(cursor_pos, self.get_active_line_length_pixels())
@@ -594,50 +658,128 @@ class ZoomableFrameView(QWidget):
         self._zoom_at(factor, event.position())
         event.accept()
 
+    def _hit_point(self, widget_pos: QPointF) -> int | None:
+        """Index of the nearest point within POINT_HIT_RADIUS_PX (screen px), else None."""
+        best: int | None = None
+        best_dist = POINT_HIT_RADIUS_PX
+        for index, point in enumerate(self._points):
+            wp = self._image_to_widget(point)
+            dist = math.hypot(wp.x() - widget_pos.x(), wp.y() - widget_pos.y())
+            if dist <= best_dist:
+                best, best_dist = index, dist
+        return best
+
+    def _delete_button_center(self) -> QPointF | None:
+        if self._selected is None or not 0 <= self._selected < len(self._points):
+            return None
+        return self._image_to_widget(self._points[self._selected]) + DELETE_BUTTON_OFFSET
+
+    def _hit_delete_button(self, widget_pos: QPointF) -> bool:
+        center = self._delete_button_center()
+        if center is None:
+            return False
+        return math.hypot(center.x() - widget_pos.x(), center.y() - widget_pos.y()) <= (
+            DELETE_BUTTON_RADIUS_PX + 4
+        )
+
+    def _widget_to_image_clamped(self, widget_pos: QPointF) -> QPoint | None:
+        """Like ``_widget_to_image`` but clamps to the visible image instead of rejecting."""
+        if self._pixmap is None or self._pixmap.isNull():
+            return None
+        rect = self.content_rect()
+        x = min(max(widget_pos.x(), float(rect.left())), float(rect.right()))
+        y = min(max(widget_pos.y(), float(rect.top())), float(rect.bottom()))
+        scale = self._display_scale()
+        if scale <= 0:
+            return None
+        image_x = (x - self._pan_offset.x()) / scale
+        image_y = (y - self._pan_offset.y()) / scale
+        image_x = min(max(image_x, 0.0), float(self._pixmap.width()))
+        image_y = min(max(image_y, 0.0), float(self._pixmap.height()))
+        return QPoint(int(round(image_x)), int(round(image_y)))
+
+    def _update_hover_cursor(self, pos: QPointF) -> None:
+        if self._hit_delete_button(pos) or self._hit_point(pos) is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def event(self, event) -> bool:
+        # macOS trackpad pinch arrives as a native zoom gesture, not a wheel event.
+        if event.type() == QEvent.Type.NativeGesture and (
+            event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture
+        ):
+            self._zoom_at(1.0 + event.value(), event.position())
+            event.accept()
+            return True
+        return super().event(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton or self._pixmap is None:
+        if self._pixmap is None:
+            super().mousePressEvent(event)
+            return
+        pos = QPointF(event.position())
+
+        if event.button() == Qt.MouseButton.RightButton:
+            index = self._hit_point(pos)
+            if index is not None:
+                self.delete_point(index)
+                event.accept()
+                return
             super().mousePressEvent(event)
             return
 
-        pos = QPointF(event.position())
-        if self._drawing_mode:
-            image_pos = self._widget_to_image(pos)
-            if image_pos is None:
-                return
-            # Holding Shift after a completed line continues the path from its
-            # last point instead of starting a brand new one.
-            extend = (
-                bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                and len(self._points) >= 2
-            )
-            if not extend:
-                self._points = [image_pos]
-            self._preview_end = image_pos
-            self._drawing_line = True
-            self._emit_line_length_changed()
-            self._emit_drawing_hud(pos)
-            self.update()
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
             return
 
-        # Only pan when the cursor is inside the aspect-ratio frame.
-        if not self.content_rect().contains(pos.toPoint()):
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if self._hit_delete_button(pos):
+            self.delete_point(self._selected)
+            event.accept()
             return
 
-        self._panning = True
+        # Clicks outside the aspect-ratio frame do nothing (no add, no pan).
+        index = self._hit_point(pos)
+        if index is None and not self.content_rect().contains(pos.toPoint()):
+            return
+
+        self._press_pos = pos
+        self._press_index = index
+        self._moved = False
         self._last_mouse_pos = pos
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if index is not None:
+            self._drag_snapshot = [QPoint(point) for point in self._points]
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = QPointF(event.position())
 
-        if self._drawing_line:
-            image_pos = self._widget_to_image(pos)
+        if self._press_pos is None:
+            self._update_hover_cursor(pos)
+            super().mouseMoveEvent(event)
+            return
+
+        if not self._moved:
+            delta = pos - self._press_pos
+            if math.hypot(delta.x(), delta.y()) < TAP_SLOP_PX:
+                return
+            self._moved = True
+            if self._press_index is not None:
+                self.setCursor(Qt.CursorShape.BlankCursor)
+            else:
+                self._panning = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+        if self._press_index is not None:
+            image_pos = self._widget_to_image_clamped(pos)
             if image_pos is not None:
-                self._preview_end = image_pos
+                self._points[self._press_index] = image_pos
+                self._drag_widget_pos = pos
                 self._emit_line_length_changed()
-                self._emit_drawing_hud(pos)
+                self._emit_drawing_hud(self._image_to_widget(image_pos))
                 self.update()
+            event.accept()
             return
 
         if self._panning:
@@ -648,47 +790,53 @@ class ZoomableFrameView(QWidget):
             self.update()
             self.view_changed.emit()
             event.accept()
-            return
-
-        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
+        if event.button() != Qt.MouseButton.LeftButton or self._press_pos is None:
             super().mouseReleaseEvent(event)
             return
 
-        if self._drawing_line:
-            image_pos = self._widget_to_image(QPointF(event.position()))
-            if image_pos is not None and self._points:
-                self._points.append(image_pos)
-                self._preview_end = None
-                self._drawing_line = False
-                self.line_changed.emit(self.get_line())
-                self._emit_line_length_changed()
-                self._emit_drawing_hud(None)
+        pos = QPointF(event.position())
+        if not self._moved:
+            if self._press_index is not None:
+                # Click on a point: select it (shows the × delete badge).
+                self._selected = self._press_index
+                self._reset_press_state()
                 self.update()
             else:
-                # Discard an incomplete first segment; keep any prior polyline.
-                if len(self._points) < 2:
-                    self._points = []
-                self._preview_end = None
-                self._drawing_line = False
-                self._emit_line_length_changed()
-                self._emit_drawing_hud(None)
-                self.update()
-            return
+                # Click on empty space: append a point to the end of the line.
+                image_pos = self._widget_to_image(pos)
+                self._reset_press_state()
+                self._selected = None
+                if image_pos is not None:
+                    self._push_undo()
+                    self._points.append(image_pos)
+                    self._notify_points_changed()
+                else:
+                    self.update()
+        elif self._press_index is not None:
+            snapshot = self._drag_snapshot
+            self._reset_press_state()
+            if snapshot is not None and snapshot != self._points:
+                self._undo_stack.append(snapshot)
+            self._notify_points_changed()
+        else:
+            self._reset_press_state()
+        self._update_hover_cursor(pos)
+        event.accept()
 
-        if self._panning:
-            self._panning = False
-            self.setCursor(
-                Qt.CursorShape.CrossCursor
-                if self._drawing_mode
-                else Qt.CursorShape.OpenHandCursor
-            )
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if self._selected is not None and key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.delete_point(self._selected)
             event.accept()
             return
-
-        super().mouseReleaseEvent(event)
+        if self._selected is not None and key == Qt.Key.Key_Escape:
+            self._selected = None
+            self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event) -> None:
         # Mirror FramePlayer: preserve layout, emit resized, then repaint.
@@ -729,14 +877,85 @@ class ZoomableFrameView(QWidget):
         painter.setClipRect(rect)
         painter.drawPixmap(target, self._pixmap)
 
-        points = self._active_points()
-        if len(points) >= 2:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        widget_points = [self._image_to_widget(point) for point in self._points]
+        if len(widget_points) >= 2:
             pen = QPen(self._line_color)
             pen.setWidth(2)
             painter.setPen(pen)
-            widget_points = [self._image_to_widget(point) for point in points]
             for start, end in zip(widget_points, widget_points[1:]):
                 painter.drawLine(start, end)
+
+        # Point handles; the selected one is larger with a white fill.
+        dragging = self._press_index if self._moved else None
+        for index, wp in enumerate(widget_points):
+            if index == self._selected or index == dragging:
+                painter.setPen(QPen(self._line_color, 3))
+                painter.setBrush(QColor(255, 255, 255))
+                radius = SELECTED_HANDLE_RADIUS_PX
+            else:
+                painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+                painter.setBrush(self._line_color)
+                radius = HANDLE_RADIUS_PX
+            painter.drawEllipse(wp, radius, radius)
+
+        painter.setClipping(False)
+        delete_center = self._delete_button_center()
+        if delete_center is not None and dragging is None:
+            self._paint_delete_button(painter, delete_center)
+        if dragging is not None and self._drag_widget_pos is not None:
+            self._paint_loupe(painter, self._points[dragging])
+
+    def _paint_delete_button(self, painter: QPainter, center: QPointF) -> None:
+        r = DELETE_BUTTON_RADIUS_PX
+        painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+        painter.setBrush(QColor(200, 40, 40))
+        painter.drawEllipse(center, r, r)
+        painter.setPen(QPen(QColor(255, 255, 255), 2))
+        d = r * 0.45
+        painter.drawLine(QPointF(center.x() - d, center.y() - d), QPointF(center.x() + d, center.y() + d))
+        painter.drawLine(QPointF(center.x() - d, center.y() + d), QPointF(center.x() + d, center.y() - d))
+
+    def _paint_loupe(self, painter: QPainter, image_point: QPoint) -> None:
+        """Magnified view of the area under the dragged point, drawn above the cursor."""
+        if self._pixmap is None:
+            return
+        size = LOUPE_SIZE_PX
+        scale = self._display_scale() * LOUPE_MAGNIFICATION
+        anchor = self._image_to_widget(image_point)
+        center = QPointF(anchor.x(), anchor.y() - size / 2 - 36)
+        if center.y() - size / 2 < 0:  # no room above: show it below the finger/cursor
+            center = QPointF(anchor.x(), anchor.y() + size / 2 + 36)
+        center.setX(min(max(center.x(), size / 2 + 2), self.width() - size / 2 - 2))
+        target = QRectF(center.x() - size / 2, center.y() - size / 2, size, size)
+
+        # Map image coordinates into the loupe: image_point lands at the loupe centre.
+        def to_loupe(point: QPoint) -> QPointF:
+            return QPointF(
+                center.x() + (point.x() - image_point.x()) * scale,
+                center.y() + (point.y() - image_point.y()) * scale,
+            )
+
+        painter.save()
+        clip = QPainterPath()
+        clip.addEllipse(target)
+        painter.setClipPath(clip)
+        painter.fillRect(target, QColor(0, 0, 0))
+        half = size / 2 / scale
+        source = QRectF(image_point.x() - half, image_point.y() - half, 2 * half, 2 * half)
+        painter.drawPixmap(target, self._pixmap, source)
+        if len(self._points) >= 2:
+            painter.setPen(QPen(self._line_color, 2))
+            loupe_points = [to_loupe(point) for point in self._points]
+            for start, end in zip(loupe_points, loupe_points[1:]):
+                painter.drawLine(start, end)
+        painter.setPen(QPen(QColor(255, 255, 255), 1))
+        painter.drawLine(QPointF(center.x() - 10, center.y()), QPointF(center.x() + 10, center.y()))
+        painter.drawLine(QPointF(center.x(), center.y() - 10), QPointF(center.x(), center.y() + 10))
+        painter.restore()
+        painter.setPen(QPen(self._line_color, 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(target)
 
 
 class FrameLineEditorWidget(QWidget):
@@ -757,7 +976,6 @@ class FrameLineEditorWidget(QWidget):
         self._drone_settings = load_drone_settings(self._settings_obj)
         self._default_altitude = drone_altitude
         self._initial_drone = initial_drone
-        self._drawing_mode = False
         # Set True to log length-HUD geometry while panning.
         self._debug_hud_layout = False
         # Sticky arrow only while the endpoint stays in the *same* outside region
@@ -787,9 +1005,13 @@ class FrameLineEditorWidget(QWidget):
         # Overlays are children of the view so they sit inside the frame area.
         self._top_panel = QWidget(self._view)
         self._top_panel.setObjectName("editorOverlayPanel")
-        top_layout = QHBoxLayout(self._top_panel)
-        top_layout.setContentsMargins(8, 6, 8, 6)
+        top_column = QVBoxLayout(self._top_panel)
+        top_column.setContentsMargins(8, 6, 8, 6)
+        top_column.setSpacing(4)
+        top_layout = QHBoxLayout()
+        top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(8)
+        top_column.addLayout(top_layout)
 
         top_layout.addWidget(QLabel("Drone:"))
         self._drone_select = QComboBox()
@@ -802,6 +1024,10 @@ class FrameLineEditorWidget(QWidget):
         self._altitude_input.setValidator(QDoubleValidator(0.0, 999.0, 2))
         self._altitude_input.setFixedWidth(70)
         top_layout.addWidget(self._altitude_input)
+        top_layout.addStretch(1)
+
+        self._hint_label = QLabel(EDITOR_HINT_TEXT)
+        top_column.addWidget(self._hint_label)
 
         # Floating shark-length HUD that follows the cursor while drawing.
         self._length_hud = QLabel(self._view)
@@ -842,29 +1068,33 @@ class FrameLineEditorWidget(QWidget):
         right_layout.setContentsMargins(6, 6, 6, 6)
         right_layout.setSpacing(6)
 
-        self._draw_line_button = QPushButton()
-        self._draw_line_button.setCheckable(True)
-        self._draw_line_button.toggled.connect(self._toggle_draw_mode)
-        self._update_draw_button_text(False)
-        self._ensure_draw_button_min_width()
-        right_layout.addWidget(self._draw_line_button)
+        self._undo_button = QPushButton("Undo")
+        self._undo_button.clicked.connect(self._view.undo)
+        right_layout.addWidget(self._undo_button)
 
-        self._clear_line_button = QPushButton("Clear Line")
+        self._clear_line_button = QPushButton("Clear")
         self._clear_line_button.clicked.connect(self._view.clear_line)
         right_layout.addWidget(self._clear_line_button)
 
-        self._toggle_draw_shortcut = QShortcut(QKeySequence(Qt.Key.Key_R), self)
-        self._toggle_draw_shortcut.activated.connect(self._draw_line_button.toggle)
+        self._undo_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), self)
+        self._undo_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._undo_shortcut.activated.connect(self._view.undo)
 
         self._drone_select.currentTextChanged.connect(self._refresh_length_hud)
         self._altitude_input.textChanged.connect(self._refresh_length_hud)
         self._view.drawing_hud_changed.connect(self._on_drawing_hud_changed)
         self._view.line_changed.connect(lambda _line: self._refresh_length_hud())
+        self._view.line_changed.connect(lambda _line: self._update_edit_buttons())
         self._view.resized.connect(self._position_overlays)
         self._view.view_changed.connect(self._refresh_length_hud)
 
+        self._update_edit_buttons()
         self._apply_overlay_styles()
         self._position_overlays()
+
+    def _update_edit_buttons(self) -> None:
+        self._undo_button.setEnabled(self._view.can_undo())
+        self._clear_line_button.setEnabled(self._view.point_count() > 0)
 
     def _apply_overlay_styles(self) -> None:
         """Apply light/dark overlay styles that match the rest of the app."""
@@ -873,11 +1103,10 @@ class FrameLineEditorWidget(QWidget):
         self._top_panel.setStyleSheet(panel_style)
         self._bottom_left_panel.setStyleSheet(panel_style)
         self._bottom_right_panel.setStyleSheet(panel_style)
-        self._draw_line_button.setStyleSheet(button_style)
+        self._undo_button.setStyleSheet(button_style)
         self._clear_line_button.setStyleSheet(button_style)
         self._cancel_button.setStyleSheet(button_style)
         self._confirm_button.setStyleSheet(button_style)
-        self._ensure_draw_button_min_width()
         self._length_hud.setStyleSheet(_overlay_hud_style())
         # Refresh arrow tint if theme changed since last show.
         if self._length_hud_arrow.isVisible():
@@ -982,10 +1211,8 @@ class FrameLineEditorWidget(QWidget):
 
     def _reset_after_load(self) -> None:
         """Shared post-load reset for load_image / load_pixmap."""
-        if self._draw_line_button.isChecked():
-            self._draw_line_button.setChecked(False)
-        else:
-            self._toggle_draw_mode(False)
+        self._update_edit_buttons()
+        self._view.setFocus(Qt.FocusReason.OtherFocusReason)
         self._length_hud.setVisible(False)
         self._length_hud_arrow.setVisible(False)
         self._position_overlays()
@@ -1029,29 +1256,6 @@ class FrameLineEditorWidget(QWidget):
             return float(text)
         except ValueError:
             return None
-
-    def _toggle_draw_mode(self, enabled: bool) -> None:
-        self._drawing_mode = enabled
-        self._view.set_drawing_mode(enabled)
-        self._update_draw_button_text(enabled)
-        self._refresh_length_hud()
-
-    def _update_draw_button_text(self, drawing: bool) -> None:
-        self._draw_line_button.setText(
-            "Move Frame (R)" if drawing else "Draw Line (R)"
-        )
-        self._position_overlays()
-
-    def _ensure_draw_button_min_width(self) -> None:
-        """Size the mode button for the longer of its two labels."""
-        button = self._draw_line_button
-        current = button.text()
-        widths: list[int] = []
-        for label in ("Draw Line (R)", "Move Frame (R)"):
-            button.setText(label)
-            widths.append(button.sizeHint().width())
-        button.setText(current)
-        button.setMinimumWidth(max(widths))
 
     def _format_shark_length_text(self, length_px: float | None) -> str | None:
         """Return a compact shark-length string (e.g. ``8ft4in``), or None if unknown."""
@@ -1812,7 +2016,7 @@ class FrameLineEditorWidget(QWidget):
         self._place_length_hud_at(endpoint, text)
 
     def _on_drawing_hud_changed(self, cursor_pos, length_px) -> None:
-        """Follow the cursor while drawing; snap to the endpoint when finished."""
+        """Follow a dragged point; snap back to the last endpoint when the drag ends."""
         if cursor_pos is None:
             self._refresh_length_hud()
             return

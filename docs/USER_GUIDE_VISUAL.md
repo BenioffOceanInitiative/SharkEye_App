@@ -89,12 +89,12 @@ When the mask view is active, you can open the **Frame Editor** to draw your own
 2. Toggle the player to **mask mode** using the switch in the bottom right of the frame (between the two shark fin icons).  
 3. Press the **Edit Frame** button (draw-line icon) in the bottom left of the frame. The player is replaced by the in-place Frame Editor.  
 4. At the top of the editor, confirm the **Drone** model and **Altitude (m)**. These must match the flight so the length in feet is accurate.  
-5. Press **Draw Line (R)** (or press **R**) to enter drawing mode.  
-6. Click and drag on the image to draw a straight segment along the shark. A live length readout appears near the cursor while you draw.
+5. Click along the shark from **nose to tail** to add points. Each click adds a point to the end of the line and connects it to the previous one, so two clicks measure a straight shark and a few more follow a curved body. The total length of all segments appears near the last point.
 ![][image17]
-7. To add another segment to the same path, hold **Shift** and click-drag from the end of the existing line.  
-8. Use the mouse wheel to **zoom**, and (when not in drawing mode) click-drag to **pan**. Press **R** again or click **Move Frame (R)** to leave drawing mode so you can pan freely.  
-9. Press **Clear Line** if you need to erase the line and start over.  
+6. **Drag** any point to adjust it. While dragging, a magnifier shows the area under the point so you can place it precisely.  
+7. **Click** a point to select it, then press the red **×** next to it (or **Delete**/**Backspace**) to remove it; right-clicking a point also removes it. The neighbouring points join up automatically. Press **Esc** to deselect.  
+8. Use the mouse wheel (or pinch on a trackpad/touchscreen) to **zoom**, and click-drag on an empty part of the image to **pan**.  
+9. Press **Undo** (or **Ctrl/Cmd+Z**) to undo the last change, or **Clear** to erase all points and start over.  
 10. Press **Confirm Changes** to save the measured length. A popup confirms that a new length was saved. Press **Cancel Changes** to leave without saving.
 ![][image18]
 **What gets saved**

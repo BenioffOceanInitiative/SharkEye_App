@@ -125,6 +125,105 @@ def app_stylesheet() -> str:
     """
 
 
+# --- Settings dialog -------------------------------------------------------
+# Mirrors the Qt app's Theme.qml / SettingsDialog.qml so the PyQt6, Qt and Flutter settings
+# screens look alike: navy title bar, sidebar with an accent bar on the current page, page
+# heading + subtitle, bordered "card" panels and equal-width button rows.
+ACCENT = "#2f80ed"
+DANGER = "#d9534f"
+
+
+def settings_colors() -> dict:
+    """Palette for the settings dialog, resolved for the current light/dark scheme."""
+    dark = is_dark_mode()
+    return {
+        "window": "#1e1e1e" if dark else "#f3f3f3",
+        "surface": "#2a2a2a" if dark else "#ffffff",
+        "alt_row": "#2f2f2f" if dark else "#f8f8f8",
+        "sub_row": "#262626" if dark else "#fafafa",
+        "text": "#eeeeee" if dark else "#222222",
+        "subtle": "#aaaaaa" if dark else "#666666",
+        "border": "#444444" if dark else "#cccccc",
+        "selected": "#33405a" if dark else "#e6effc",
+        "hover": "#303030" if dark else "#f2f2f2",
+        "button": "#333333" if dark else "#ffffff",
+        "button_hover": "#3b3b3b" if dark else "#f0f0f0",
+        "disabled": "#777777" if dark else "#a0a0a0",
+        "accent": ACCENT,
+        "danger": DANGER,
+    }
+
+
+def settings_dialog_stylesheet() -> str:
+    """QSS for ``SettingsDialog`` (scoped by object name so the rest of the app keeps its look)."""
+    c = settings_colors()
+    return f"""
+    QDialog#settingsDialog {{ background: {c['window']}; }}
+    QDialog#settingsDialog QLabel {{ color: {c['text']}; }}
+    QWidget#settingsTitleBar {{ background: {BRAND_NAVY}; }}
+    QDialog#settingsDialog QLabel#settingsTitle {{ color: {ON_BRAND}; font-size: 17px; font-weight: 600; }}
+    QDialog#settingsDialog QPushButton#settingsClose {{ background: transparent; border: none; min-height: 0; padding: 4px; }}
+    QDialog#settingsDialog QPushButton#settingsClose:hover {{ background: rgba(255, 255, 255, 0.12); border-radius: 4px; }}
+
+    QListWidget#settingsSidebar {{
+        background: {c['surface']}; border: none; border-right: 1px solid {c['border']};
+        outline: 0; padding-top: 10px;
+    }}
+    QListWidget#settingsSidebar::item {{
+        height: 40px; padding-left: 10px; color: {c['text']}; border: none;
+        border-left: 3px solid transparent;
+    }}
+    QListWidget#settingsSidebar::item:hover {{ background: {c['hover']}; }}
+    QListWidget#settingsSidebar::item:selected {{
+        background: {c['selected']}; color: {c['accent']}; border-left: 3px solid {c['accent']};
+    }}
+
+    QDialog#settingsDialog QLabel#settingsPageTitle {{ font-size: 20px; font-weight: 700; }}
+    QDialog#settingsDialog QLabel#settingsSubtle {{ color: {c['subtle']}; }}
+
+    QFrame#settingsCard, QTableWidget#settingsCard, QScrollArea#settingsCard {{
+        background: {c['surface']}; border: 1px solid {c['border']}; border-radius: 6px;
+    }}
+    QTableWidget#settingsCard {{
+        alternate-background-color: {c['alt_row']}; gridline-color: transparent;
+        selection-background-color: transparent; color: {c['text']};
+    }}
+    QTableWidget#settingsCard::item {{ padding-left: 6px; border: none; }}
+    QWidget#droneList {{ background: {c['surface']}; }}
+    QWidget#droneResolutionRow {{ background: {c['sub_row']}; }}
+    QFrame#settingsDivider {{ background: {c['border']}; border: none; }}
+
+    QDialog#settingsDialog QPushButton {{
+        min-height: 32px; padding: 0 14px; border: 1px solid {c['border']}; border-radius: 5px;
+        background: {c['button']}; color: {c['text']};
+    }}
+    QDialog#settingsDialog QPushButton:hover {{ background: {c['button_hover']}; }}
+    QDialog#settingsDialog QPushButton:disabled {{ color: {c['disabled']}; }}
+    QDialog#settingsDialog QPushButton#primaryButton {{
+        background: {c['accent']}; border-color: {c['accent']}; color: white; font-weight: 600;
+    }}
+    QDialog#settingsDialog QPushButton#primaryButton:hover {{ background: #2a72d4; }}
+    QDialog#settingsDialog QPushButton#primaryButton:disabled {{
+        background: {c['button']}; border-color: {c['border']}; color: {c['disabled']}; font-weight: 400;
+    }}
+    QDialog#settingsDialog QPushButton#flatButton, QDialog#settingsDialog QPushButton#flatDanger,
+    QDialog#settingsDialog QPushButton#iconButton {{
+        background: transparent; border: none; min-height: 28px; padding: 0 8px;
+    }}
+    QDialog#settingsDialog QPushButton#flatDanger {{ color: {c['danger']}; }}
+    QDialog#settingsDialog QPushButton#flatButton:hover, QDialog#settingsDialog QPushButton#flatDanger:hover,
+    QDialog#settingsDialog QPushButton#iconButton:hover {{ background: {c['hover']}; }}
+    QDialog#settingsDialog QPushButton#iconButton {{ min-height: 28px; min-width: 28px; padding: 0; }}
+
+    QDialog#settingsDialog QLineEdit, QDialog#settingsDialog QComboBox#settingsField {{
+        min-height: 28px; padding: 0 8px; border: 1px solid {c['border']}; border-radius: 4px;
+        background: {c['surface']}; color: {c['text']};
+    }}
+    QDialog#settingsDialog QLineEdit:focus {{ border-color: {c['accent']}; }}
+    QComboBox#settingsPagePicker {{ min-height: 34px; padding: 0 10px; font-weight: 600; }}
+    """
+
+
 def apply_theme(app) -> None:
     """Install the app-wide stylesheet. Call once after creating the QApplication."""
     app.setStyleSheet(app_stylesheet())
