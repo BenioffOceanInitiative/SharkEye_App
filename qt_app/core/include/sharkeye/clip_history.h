@@ -2,8 +2,9 @@
 //
 // Port of tracking.AsyncFrameEncoder + the per-track `track['frames']` deque: every frame on
 // which a track was updated is downscaled to <=1080p and JPEG-encoded on a background thread,
-// and only the compressed bytes are kept (deque maxlen 100 per track). Raw frames never
-// accumulate — see docs/MEMORY_PROFILE.md.
+// and written straight to a spill folder (deque maxlen 100 per track). Nothing but a few numbers
+// per frame stays in RAM, however many tracks a noisy video creates: at up to 400 KB per JPEG, 30
+// tracks would otherwise hold over 1 GB. See docs/MEMORY_PROFILE.md.
 #pragma once
 
 #include <condition_variable>
@@ -11,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -19,7 +21,7 @@
 namespace sharkeye {
 
 struct ClipFrame {
-  std::vector<uint8_t> jpeg;  // <=1080p JPEG
+  std::string path;           // <=1080p JPEG in the spill folder
   int width = 0, height = 0;  // JPEG dims
   float cx = 0, cy = 0, w = 0, h = 0;  // box in SOURCE pixels
   float conf = 0;
@@ -29,6 +31,7 @@ struct ClipFrame {
 
 struct ClipHistory {
   int source_width = 0, source_height = 0;
+  int next_file = 0;
   std::deque<ClipFrame> frames;  // maxlen 100
 };
 
@@ -37,7 +40,9 @@ class AsyncClipEncoder {
   static constexpr size_t kMaxFramesPerTrack = 100;
   static constexpr int kMaxW = 1920, kMaxH = 1080;
 
-  explicit AsyncClipEncoder(size_t queue_depth = 4, int jpeg_quality = 85);
+  // Each queued job pins a decoder buffer (64 MB at 5.3K). Encoding is faster than detection, so
+  // two is enough to never stall the inference thread.
+  explicit AsyncClipEncoder(std::string spill_dir, size_t queue_depth = 2, int jpeg_quality = 85);
   ~AsyncClipEncoder();
 
   // Blocks while the queue is full (bounded memory). Frame is held by refcount until encoded.
@@ -57,14 +62,15 @@ class AsyncClipEncoder {
   };
   void Loop();
 
+  const std::string spill_dir_;
   const size_t depth_;
   const int quality_;
-  std::thread thread_;
   std::mutex mu_;
   std::condition_variable cv_push_, cv_pop_;
   std::deque<Job> queue_;
   bool stop_ = false;
   std::map<int, ClipHistory> histories_;
+  std::thread thread_;  // last: started only after everything above exists
 };
 
 // Encode a strided BGRA frame as a <=max_w x max_h JPEG. Returns dims via out params.

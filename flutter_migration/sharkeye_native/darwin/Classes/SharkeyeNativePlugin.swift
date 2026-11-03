@@ -103,7 +103,7 @@ public class SharkeyeNativePlugin: NSObject, FlutterPlugin, SharkeyeHostApi {
             DispatchQueue.main.async { self.events.onProgress(event: event) { _ in } }
           },
           preview: { pixelBuffer in
-            // No copy, no channel message: hand the decoder's IOSurface to the texture.
+            // No channel message: a small scaled copy (SKEngine.mm) goes straight to the texture.
             self.preview?.push(pixelBuffer)
           },
           detections: { width, height, boxes in
@@ -201,8 +201,7 @@ public class SharkeyeNativePlugin: NSObject, FlutterPlugin, SharkeyeHostApi {
   }
 }
 
-/// Zero-copy preview: Flutter's Metal renderer samples the CVPixelBuffer (IOSurface) that
-/// VideoToolbox decoded into. No pixels ever touch Dart.
+/// Flutter's Metal renderer samples this small IOSurface buffer directly. No pixels touch Dart.
 final class PreviewTexture: NSObject, FlutterTexture {
   private let lock = NSLock()
   private var latest: CVPixelBuffer?

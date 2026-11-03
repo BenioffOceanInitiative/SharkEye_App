@@ -1,10 +1,11 @@
 // Cloud upload (UploadThread + add_experiment_to_zip): zips an experiment's upload folders
 // with images downscaled to <=1080p and POSTs it as multipart/form-data to the Cloud
-// Function. Zipping runs in a background isolate; the POST is async.
+// Function. Zipping runs in a background isolate; the zip is built on disk and streamed to the
+// POST, because an experiment can be larger than the memory an iPad gives the app.
 import 'dart:io';
 import 'dart:isolate';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
@@ -56,21 +57,24 @@ class Uploader extends ChangeNotifier {
     return out;
   }
 
-  Future<UploadOutcome> uploadExperiment(String experimentDir) async {
+  Future<UploadOutcome> uploadExperiment(String experimentDir, {@visibleForTesting Uri? url}) async {
     final name = p.basename(experimentDir);
     final zipName = '$name.zip';
     debugPrint("[upload] Zipping experiment '$experimentDir' -> $zipName");
     _setStatus('Zipping $name…');
+    Directory? tempDir;
     try {
-      final result = await Isolate.run(() => buildExperimentZip(experimentDir));
+      tempDir = Directory.systemTemp.createTempSync('sharkeye_upload_');
+      final zipPath = p.join(tempDir.path, zipName);
+      final result = await Isolate.run(() => buildExperimentZip(experimentDir, zipPath));
       if (result.fileCount == 0) {
         return UploadOutcome(experimentDir, false, 'Nothing to upload in $experimentDir');
       }
       debugPrint('[upload] $zipName: ${result.fileCount} file(s), '
-          '${(result.bytes.length / 1024).toStringAsFixed(1)} KB; POST -> $uploadApiUrl');
-      _setStatus('Uploading $name (${result.fileCount} files, ${result.bytes.length ~/ 1024} KB)…');
-      final req = http.MultipartRequest('POST', Uri.parse(uploadApiUrl));
-      req.files.add(http.MultipartFile.fromBytes('file', result.bytes, filename: zipName));
+          '${(result.sizeBytes / 1024).toStringAsFixed(1)} KB; POST -> $uploadApiUrl');
+      _setStatus('Uploading $name (${result.fileCount} files, ${result.sizeBytes ~/ 1024} KB)…');
+      final req = http.MultipartRequest('POST', url ?? Uri.parse(uploadApiUrl));
+      req.files.add(http.MultipartFile('file', File(zipPath).openRead(), result.sizeBytes, filename: zipName));
       final resp = await http.Response.fromStream(await req.send());
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final msg = 'Upload failed: HTTP ${resp.statusCode} ${resp.reasonPhrase ?? ''}'.trim();
@@ -88,13 +92,18 @@ class Uploader extends ChangeNotifier {
     } catch (e) {
       debugPrint('[upload] $zipName: FAILED (unexpected error): $e');
       return UploadOutcome(experimentDir, false, 'An unexpected error occurred: $e');
+    } finally {
+      try {
+        tempDir?.deleteSync(recursive: true);
+      } catch (_) {}
     }
   }
 }
 
 class ZipResult {
-  const ZipResult(this.bytes, this.fileCount);
-  final Uint8List bytes;
+  const ZipResult(this.path, this.sizeBytes, this.fileCount);
+  final String path;
+  final int sizeBytes;
   final int fileCount;
 }
 
@@ -141,22 +150,47 @@ void refreshYoloLabelsFromCsv(String experimentDir) {
   }
 }
 
-/// _downscale_image_bytes: JPEG bytes scaled to fit 1920x1080 (quality 90), or null on
-/// failure so the caller ships the file verbatim. Images already within bounds are passed
-/// through unchanged (same pixels, no re-encode).
-Uint8List? downscaleImageBytes(Uint8List data, String path) {
-  try {
-    final lower = path.toLowerCase();
-    img.Image? decoded;
-    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-      final info = img.JpegDecoder().startDecode(data);
-      if (info != null && info.width <= uploadImageMaxW && info.height <= uploadImageMaxH) return data;
-      decoded = img.decodeJpg(data);
-    } else {
-      decoded = img.decodeImage(data);
+/// Pixel size from a JPEG's start-of-frame marker, or null if `head` doesn't contain one.
+(int, int)? jpegSize(Uint8List head) {
+  if (head.length < 4 || head[0] != 0xFF || head[1] != 0xD8) return null;
+  var i = 2;
+  while (i + 9 < head.length) {
+    if (head[i] != 0xFF) return null;
+    final marker = head[i + 1];
+    if (marker == 0xFF) {
+      i++; // padding before a marker
+      continue;
     }
+    final isStartOfFrame = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+    if (isStartOfFrame) return ((head[i + 7] << 8) | head[i + 8], (head[i + 5] << 8) | head[i + 6]);
+    i += 2 + ((head[i + 2] << 8) | head[i + 3]);
+  }
+  return null;
+}
+
+/// _downscale_image_bytes: the file as JPEG bytes scaled to fit 1920x1080 (quality 90), or null
+/// when it should ship verbatim: already within bounds (same pixels, no re-encode) or unreadable.
+/// Only images that really need scaling are read into memory, one at a time.
+Uint8List? downscaledImage(File file) {
+  try {
+    final lower = file.path.toLowerCase();
+    final isJpeg = lower.endsWith('.jpg') || lower.endsWith('.jpeg');
+    if (isJpeg) {
+      final raf = file.openSync();
+      final Uint8List head;
+      try {
+        head = raf.readSync(64 * 1024);
+      } finally {
+        raf.closeSync();
+      }
+      final size = jpegSize(head);
+      if (size != null && size.$1 <= uploadImageMaxW && size.$2 <= uploadImageMaxH) return null;
+    }
+    final data = file.readAsBytesSync();
+    final decoded = isJpeg ? img.decodeJpg(data) : img.decodeImage(data);
     if (decoded == null) return null;
     final w = decoded.width, h = decoded.height;
+    if (isJpeg && w <= uploadImageMaxW && h <= uploadImageMaxH) return null;
     final scale = [uploadImageMaxW / w, uploadImageMaxH / h, 1.0].reduce((a, b) => a < b ? a : b);
     var out = decoded;
     if (scale < 1.0) {
@@ -171,25 +205,31 @@ Uint8List? downscaleImageBytes(Uint8List data, String path) {
   }
 }
 
-/// add_experiment_to_zip over uploadFolders; runs in an isolate.
-ZipResult buildExperimentZip(String experimentDir) {
+/// add_experiment_to_zip over uploadFolders; runs in an isolate. Files stream straight into the
+/// zip on disk, so memory use doesn't grow with the size of the experiment.
+Future<ZipResult> buildExperimentZip(String experimentDir, String zipPath) async {
   refreshYoloLabelsFromCsv(experimentDir);
-  final archive = Archive();
+  final encoder = ZipFileEncoder()..create(zipPath);
   var count = 0;
-  for (final folder in uploadFolders) {
-    final dir = Directory(p.join(experimentDir, folder));
-    if (!dir.existsSync()) continue;
-    for (final f in dir.listSync(recursive: true).whereType<File>()) {
-      final arcname = p.relative(f.path, from: experimentDir).replaceAll('\\', '/');
-      final lower = f.path.toLowerCase();
-      Uint8List data = f.readAsBytesSync();
-      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png')) {
-        data = downscaleImageBytes(data, f.path) ?? data;
+  try {
+    for (final folder in uploadFolders) {
+      final dir = Directory(p.join(experimentDir, folder));
+      if (!dir.existsSync()) continue;
+      for (final f in dir.listSync(recursive: true).whereType<File>()) {
+        final arcname = p.relative(f.path, from: experimentDir).replaceAll('\\', '/');
+        final lower = f.path.toLowerCase();
+        final isImage = lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png');
+        final scaled = isImage ? downscaledImage(f) : null;
+        if (scaled != null) {
+          encoder.addArchiveFile(ArchiveFile.bytes(arcname, scaled));
+        } else {
+          await encoder.addFile(f, arcname);
+        }
+        count++;
       }
-      archive.addFile(ArchiveFile.bytes(arcname, data));
-      count++;
     }
+  } finally {
+    await encoder.close();
   }
-  final bytes = ZipEncoder().encodeBytes(archive);
-  return ZipResult(bytes, count);
+  return ZipResult(zipPath, File(zipPath).lengthSync(), count);
 }

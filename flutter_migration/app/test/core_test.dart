@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:archive/archive_io.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:sharkeye/core/csv.dart';
 import 'package:sharkeye/core/experiment_utils.dart';
@@ -141,6 +144,53 @@ void main() {
     expect(t.header.take(2), ['experiment_folder', 'csv_source']);
     expect(t.rows, hasLength(1));
     expect(t.rows.single[0], '01022026_090000');
+  });
+
+  test('jpegSize reads the header and rejects anything else', () {
+    final jpeg = img.encodeJpg(img.Image(width: 321, height: 123));
+    expect(jpegSize(jpeg), (321, 123));
+    expect(jpegSize(Uint8List.fromList([1, 2, 3, 4, 5])), isNull);
+    expect(jpegSize(Uint8List.sublistView(jpeg, 0, 6)), isNull); // cut off before the size
+  });
+
+  test('uploadExperiment streams a zip with large images scaled and the rest verbatim', () async {
+    final dir = makeExperiment('01022026_100000', [row(1)]);
+    final small = img.encodeJpg(img.Image(width: 640, height: 360));
+    final smallPath = p.join(dir, 'frames', 'DJI_0001.MP4_1.jpg');
+    File(smallPath).writeAsBytesSync(small);
+    File(p.join(dir, 'masks', 'DJI_0001.MP4_1.jpg')).writeAsBytesSync(img.encodeJpg(img.Image(width: 3840, height: 2160)));
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final received = <int>[];
+    final served = server.first.then((request) async {
+      await request.forEach(received.addAll);
+      request.response.statusCode = 200;
+      await request.response.close();
+    });
+    final outcome = await Uploader.instance
+        .uploadExperiment(dir, url: Uri.parse('http://127.0.0.1:${server.port}/upload'));
+    await served;
+    await server.close();
+    expect(outcome.ok, isTrue, reason: outcome.message);
+
+    // The zip is the multipart body between the part's headers and the closing boundary.
+    final zipMagic = [0x50, 0x4B, 0x03, 0x04];
+    var start = 0;
+    while (!(received[start] == zipMagic[0] && received[start + 1] == zipMagic[1] &&
+        received[start + 2] == zipMagic[2] && received[start + 3] == zipMagic[3])) {
+      start++;
+    }
+    final archive = ZipDecoder().decodeBytes(received.sublist(start));
+    final names = archive.files.map((f) => f.name).toSet();
+    expect(names, containsAll(['detection_results/DJI_0001.MP4.csv', 'frames/DJI_0001.MP4_1.jpg',
+        'masks/DJI_0001.MP4_1.jpg', 'shark_frames/DJI_0001.MP4_1/frame_0000.txt']));
+    expect(names.where((n) => n.startsWith('bounding_boxes/')), isEmpty);
+
+    Uint8List content(String name) => archive.files.firstWhere((f) => f.name == name).content;
+    expect(content('frames/DJI_0001.MP4_1.jpg'), small);
+    final scaled = jpegSize(content('masks/DJI_0001.MP4_1.jpg'));
+    expect(scaled, (1920, 1080));
+    expect(Directory.systemTemp.listSync().where((e) => p.basename(e.path).startsWith('sharkeye_upload_')), isEmpty);
   });
 
   test('refreshYoloLabelsFromCsv rewrites the class token per label', () {

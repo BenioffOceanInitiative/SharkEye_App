@@ -3,6 +3,8 @@
 #include "sharkeye/image_util.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 
 #include "third_party/stb_image_write.h"
 
@@ -33,8 +35,12 @@ std::vector<uint8_t> EncodeJpegFit(const Frame& f, int max_w, int max_h, int qua
   return out;
 }
 
-AsyncClipEncoder::AsyncClipEncoder(size_t queue_depth, int jpeg_quality)
-    : depth_(queue_depth), quality_(jpeg_quality), thread_([this] { Loop(); }) {}
+AsyncClipEncoder::AsyncClipEncoder(std::string spill_dir, size_t queue_depth, int jpeg_quality)
+    : spill_dir_(std::move(spill_dir)), depth_(queue_depth), quality_(jpeg_quality) {
+  std::error_code ec;
+  std::filesystem::create_directories(spill_dir_, ec);
+  thread_ = std::thread([this] { Loop(); });  // last: Loop() uses the members above
+}
 
 AsyncClipEncoder::~AsyncClipEncoder() { Finish(); }
 
@@ -73,15 +79,24 @@ void AsyncClipEncoder::Loop() {
       cv_pop_.notify_one();
     }
     ClipFrame cf;
-    cf.jpeg = EncodeJpegFit(job.frame, kMaxW, kMaxH, quality_, &cf.width, &cf.height);
+    const std::vector<uint8_t> jpeg = EncodeJpegFit(job.frame, kMaxW, kMaxH, quality_, &cf.width, &cf.height);
     cf.cx = job.cx; cf.cy = job.cy; cf.w = job.w; cf.h = job.h;
     cf.conf = job.conf; cf.length_ft = job.length_ft; cf.t_ms = job.t_ms;
     ClipHistory& hist = histories_[job.track_id];
     hist.source_width = job.frame.width;
     hist.source_height = job.frame.height;
-    hist.frames.push_back(std::move(cf));
-    if (hist.frames.size() > kMaxFramesPerTrack) hist.frames.pop_front();
     job.frame = Frame{};  // release the decoder buffer as soon as it's encoded
+    cf.path = (std::filesystem::path(spill_dir_) /
+               (std::to_string(job.track_id) + "_" + std::to_string(hist.next_file++) + ".jpg")).string();
+    std::ofstream out(cf.path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    if (!out.good()) continue;  // disk full: the clip is one frame shorter
+    hist.frames.push_back(std::move(cf));
+    if (hist.frames.size() > kMaxFramesPerTrack) {
+      std::error_code ec;
+      std::filesystem::remove(hist.frames.front().path, ec);
+      hist.frames.pop_front();
+    }
   }
 }
 

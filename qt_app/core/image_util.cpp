@@ -59,13 +59,56 @@ void BlendMask(Image& img, const std::vector<uint8_t>& mask, uint8_t r, uint8_t 
   }
 }
 
+MaskBox FindMaskBox(const std::vector<uint8_t>& mask, int w, int h) {
+  MaskBox box{w, h, 0, 0};
+  for (int y = 0; y < h; ++y) {
+    const uint8_t* row = mask.data() + static_cast<size_t>(y) * w;
+    for (int x = 0; x < w; ++x) {
+      if (!row[x]) continue;
+      box.x0 = std::min(box.x0, x);
+      box.x1 = std::max(box.x1, x + 1);
+      box.y0 = std::min(box.y0, y);
+      box.y1 = y + 1;
+    }
+  }
+  return box;
+}
+
+Image CopyRect(const Image& img, const MaskBox& box) {
+  Image patch{box.width(), box.height(), img.channels,
+              std::vector<uint8_t>(static_cast<size_t>(box.width()) * box.height() * img.channels)};
+  const size_t row_bytes = static_cast<size_t>(box.width()) * img.channels;
+  for (int y = 0; y < box.height(); ++y) {
+    const size_t src = (static_cast<size_t>(y + box.y0) * img.width + box.x0) * img.channels;
+    std::copy_n(img.data.data() + src, row_bytes, patch.data.data() + y * row_bytes);
+  }
+  return patch;
+}
+
+void PasteRect(Image& img, const Image& patch, const MaskBox& box) {
+  const size_t row_bytes = static_cast<size_t>(box.width()) * img.channels;
+  for (int y = 0; y < box.height(); ++y) {
+    const size_t dst = (static_cast<size_t>(y + box.y0) * img.width + box.x0) * img.channels;
+    std::copy_n(patch.data.data() + y * row_bytes, row_bytes, img.data.data() + dst);
+  }
+}
+
 double FindPixelLength(const std::vector<uint8_t>& mask, int w, int h) {
+  // Everything below works inside the mask's bounding box, so a small shark in a 5.3K frame
+  // doesn't need a 64 MB label buffer. Coordinates are box-relative; only distances are used.
+  const MaskBox box = FindMaskBox(mask, w, h);
+  if (box.empty()) return 0;
+  const int rw = box.width(), rh = box.height();
+  const auto set = [&](int x, int y) {
+    return mask[static_cast<size_t>(y + box.y0) * w + x + box.x0] != 0;
+  };
+
   // 1. Largest 8-connected component (scipy.ndimage.label equivalent), iterative flood fill.
-  std::vector<int> label(mask.size(), 0);
+  std::vector<int> label(static_cast<size_t>(rw) * rh, 0);
   std::vector<int> stack;
   int best_label = 0, best_size = 0, next = 0;
-  for (int start = 0; start < static_cast<int>(mask.size()); ++start) {
-    if (!mask[start] || label[start]) continue;
+  for (int start = 0; start < static_cast<int>(label.size()); ++start) {
+    if (!set(start % rw, start / rw) || label[start]) continue;
     const int id = ++next;
     int size = 0;
     stack.push_back(start);
@@ -74,13 +117,13 @@ double FindPixelLength(const std::vector<uint8_t>& mask, int w, int h) {
       const int p = stack.back();
       stack.pop_back();
       ++size;
-      const int px = p % w, py = p / w;
+      const int px = p % rw, py = p / rw;
       for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx) {
           const int nx = px + dx, ny = py + dy;
-          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-          const int q = ny * w + nx;
-          if (mask[q] && !label[q]) { label[q] = id; stack.push_back(q); }
+          if (nx < 0 || ny < 0 || nx >= rw || ny >= rh) continue;
+          const int q = ny * rw + nx;
+          if (set(nx, ny) && !label[q]) { label[q] = id; stack.push_back(q); }
         }
     }
     if (size > best_size) { best_size = size; best_label = id; }
@@ -91,10 +134,10 @@ double FindPixelLength(const std::vector<uint8_t>& mask, int w, int h) {
   //    leftmost/rightmost pixel of each row can be on the hull, which keeps this cheap.
   struct P { long long x, y; };
   std::vector<P> pts;
-  for (int y = 0; y < h; ++y) {
+  for (int y = 0; y < rh; ++y) {
     int lo = -1, hi = -1;
-    for (int x = 0; x < w; ++x)
-      if (label[y * w + x] == best_label) { if (lo < 0) lo = x; hi = x; }
+    for (int x = 0; x < rw; ++x)
+      if (label[y * rw + x] == best_label) { if (lo < 0) lo = x; hi = x; }
     if (lo >= 0) { pts.push_back({lo, y}); if (hi != lo) pts.push_back({hi, y}); }
   }
   std::sort(pts.begin(), pts.end(), [](P a, P b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });

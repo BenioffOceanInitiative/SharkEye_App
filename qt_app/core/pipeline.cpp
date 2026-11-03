@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -72,17 +71,6 @@ int64_t SamRunBytes(int width, int height) {
 bool MemoryFits(int64_t needed) {
   const int64_t available = AvailableMemoryBytes();
   return available < 0 || available >= needed;
-}
-
-// Decode one source frame by index. Returns the first frame at/after it, so check f.index.
-Frame DecodeFrameAt(FrameSource& source, int64_t index) {
-  source.SetKeyframesOnly(false);
-  source.SeekToKeyframeAtOrBefore(index);
-  Frame f;
-  while (source.Next(&f)) {
-    if (f.index >= index) break;
-  }
-  return f;
 }
 
 constexpr const char* kYoloClassNames[] = {"shark", "kelp", "other"};  // YOLO_CLASS_NAMES
@@ -152,9 +140,20 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
   auto prefetch = std::make_unique<PrefetchingFrameSource>(source, KeyframeSampler::kDefaultDenseStride);
   auto sampler_owner = std::make_unique<KeyframeSampler>(*prefetch, KeyframeSampler::kDefaultDenseStride);
   KeyframeSampler& sampler = *sampler_owner;
-  // Per-track <=1080p JPEG history, encoded off the inference thread (AsyncFrameEncoder).
+  // Per-track <=1080p JPEG history, encoded off the inference thread (AsyncFrameEncoder) and kept
+  // on disk until the export below moves it into shark_frames/. A cancelled run or a re-run of
+  // the same video leaves nothing behind.
+  const fs::path spill_dir = fs::path(req.output_dir) / ".clip_spill" / video_file;
+  struct SpillCleanup {
+    fs::path dir;
+    ~SpillCleanup() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+      fs::remove(dir.parent_path(), ec);  // only succeeds once it's empty
+    }
+  } spill_cleanup{spill_dir};
   std::unique_ptr<AsyncClipEncoder> clips;
-  if (req.export_shark_frames) clips = std::make_unique<AsyncClipEncoder>();
+  if (req.export_shark_frames) clips = std::make_unique<AsyncClipEncoder>(spill_dir.string());
 
   double t_decode = 0, t_detect = 0, t_track = 0;
   const auto t_loop = Clock::now();
@@ -233,6 +232,7 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
       tracker.tracks().size());
   sampler_owner.reset();
   prefetch.reset();  // stops the decode thread; from here `source` is used directly
+  source.ReleaseDecoder();  // comes back for each track's best frame
   LogMemory(cb, "detection done");
   if (cancelled_) {
     Log(cb, "[video] cancelled");
@@ -279,8 +279,12 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
       for (const ClipFrame& cf : hist.frames) {
         char name[32];
         std::snprintf(name, sizeof name, "frame_%04d", seq);
-        std::ofstream(dir / (std::string(name) + ".jpg"), std::ios::binary)
-            .write(reinterpret_cast<const char*>(cf.jpeg.data()), cf.jpeg.size());
+        std::error_code move_error;
+        fs::rename(cf.path, dir / (std::string(name) + ".jpg"), move_error);
+        if (move_error) {
+          Log(cb, "[frames] track %d: could not save %s: %s", tr.track_id, name, move_error.message().c_str());
+          continue;
+        }
         // YOLO label normalized by the SOURCE dims (class 0 = shark; relabelled at upload).
         char label[128];
         std::snprintf(label, sizeof label, "0 %.6f %.6f %.6f %.6f\n", cf.cx / hist.source_width,
@@ -303,7 +307,6 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
         meta << (i ? ", " : "") << JsonString(kYoloClassNames[i]);
       meta << "], \"frames\": [" << meta_frames << "]}";
       tr.clip_dir = dir.string();
-      std::deque<ClipFrame>().swap(hist.frames);  // on disk now; give the JPEG bytes back
       Log(cb, "[frames] track %d: %d frame(s) + YOLO labels -> %s", tr.track_id, seq, dir.string().c_str());
     }
     result.timings_ms["export"] = MsSince(t_exp);
@@ -321,7 +324,11 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
   struct SamLease {  // unloads on every way out, including cancel and exceptions
     SamSegmenter& sam;
     bool loaded = false;
-    ~SamLease() { if (loaded) sam.Unload(); }
+    void Release() {
+      if (loaded) sam.Unload();
+      loaded = false;
+    }
+    ~SamLease() { Release(); }
   } sam_lease{segmenter_};
   if (wants_sam) {
     detector_.Unload();
@@ -356,8 +363,8 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
       cb.on_progress(sampled_frames, info.total_frames, info.total_frames,
                      tracker.UniqueSharks(), status);
 
-    const Frame f = DecodeFrameAt(source, t.best_frame_index);
-    if (!f.valid()) {
+    Frame f;
+    if (!source.DecodeExact(t.best_frame_index, &f)) {
       Log(cb, "[frames] track %d: could not re-decode frame %lld, no images written", id,
           static_cast<long long>(t.best_frame_index));
       continue;
@@ -368,6 +375,7 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
     }
     source.ReleaseDecoder();  // keeps `f`; the buffer pool would otherwise sit under SAM's peak
 
+    const int frame_w = f.width, frame_h = f.height;
     const Box& b = t.best_pos;
     const float x1 = b.cx - b.w / 2, y1 = b.cy - b.h / 2, x2 = b.cx + b.w / 2, y2 = b.cy + b.h / 2;
     const std::string stem = video_file + "_" + std::to_string(id) + ".jpg";
@@ -378,23 +386,31 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
     WriteJpeg(tr.frame_path, rgb);
     double t_jpeg = MsSince(t0);
 
-    if (tr.significant && sam_lease.loaded && MemoryFits(SamRunBytes(f.width, f.height))) {
+    const bool run_sam = tr.significant && sam_lease.loaded && MemoryFits(SamRunBytes(frame_w, frame_h));
+    SamSegmenter::Input sam_input;
+    if (run_sam) sam_input = segmenter_.Preprocess(f);
+    f = Frame{};  // `rgb` and `sam_input` have what's left to do; give the 64 MB buffer back
+
+    if (run_sam) {
       try {
-        const auto mask = segmenter_.Segment(f, x1, y1, x2, y2);
+        const auto mask = segmenter_.Segment(std::move(sam_input), x1, y1, x2, y2);
         t0 = Clock::now();
-        const double px = FindPixelLength(mask, f.width, f.height);
+        const double px = FindPixelLength(mask, frame_w, frame_h);
         const double t_len = MsSince(t0);
-        t.longest_length_ft = px * tracker.PixelSizeM(f.width, f.height) * 3.28084;
+        t.longest_length_ft = px * tracker.PixelSizeM(frame_w, frame_h) * 3.28084;
         const auto& st = segmenter_.last_timings();
         Log(cb, "[sam] track %d: preprocess %.0f ms, encoder %.0f ms, decoder %.0f ms, "
                 "mask length %.0f ms -> %.0f px = %.2f ft",
             id, st.preprocess_ms, st.encoder_ms, st.decoder_ms, t_len, px, t.longest_length_ft);
 
+        // Draw the overlay in place and undo it, instead of copying the whole frame.
         t0 = Clock::now();
-        Image overlay = rgb;
-        BlendMask(overlay, mask, 30, 144, 255, 0.5f);
+        const MaskBox box = FindMaskBox(mask, frame_w, frame_h);
+        const Image under_mask = box.empty() ? Image{} : CopyRect(rgb, box);
+        BlendMask(rgb, mask, 30, 144, 255, 0.5f);
         tr.mask_path = (fs::path(req.output_dir) / "masks" / stem).string();
-        WriteJpeg(tr.mask_path, overlay);
+        WriteJpeg(tr.mask_path, rgb);
+        if (!box.empty()) PasteRect(rgb, under_mask, box);
         t_jpeg += MsSince(t0);
       } catch (const std::exception& e) {
         Log(cb, "[sam] track %d: segmentation failed, keeping box length: %s", id, e.what());
@@ -419,8 +435,9 @@ RunResult Pipeline::Run(FrameSource& source, const RunRequest& req, const Callba
 
     WriteCsv(csv_path, req, tracker, result.tracks);  // this track's SAM length survives a kill
   }
+  sam_lease.Release();
   result.timings_ms["segment"] = MsSince(t_seg);
-  LogMemory(cb, "segmentation done");
+  LogMemory(cb, "segmentation done, SAM unloaded");
 
   result.timings_ms["total"] = MsSince(t_total);
   Log(cb, "[video] %s done in %.1f s (inference %.1f s, segmentation+export %.1f s) -> %s",

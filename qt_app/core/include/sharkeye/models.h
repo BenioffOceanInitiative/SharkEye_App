@@ -50,8 +50,17 @@ class SamSegmenter {
   SamSegmenter(const std::string& encoder_onnx, const std::string& decoder_onnx);
   void Load();
   void Unload();
-  // Returns a binary mask (frame.height x frame.width, 0/255) for the given xyxy box.
-  std::vector<uint8_t> Segment(const Frame& frame, float x1, float y1, float x2, float y2);
+
+  // The encoder's input, which is all SAM needs from the frame. Make this, then let the
+  // full-resolution frame go before running Segment(), SAM's most memory-hungry step.
+  struct Input {
+    std::vector<float> image;  // 3 x 1024 x 1024, normalized and padded
+    float scale = 1;           // source pixels -> encoder pixels
+    int width = 0, height = 0;  // source size
+  };
+  Input Preprocess(const Frame& frame);
+  // Returns a binary mask (height x width, 0/255) for the given xyxy box in source pixels.
+  std::vector<uint8_t> Segment(Input input, float x1, float y1, float x2, float y2);
 
   struct Timings { double preprocess_ms = 0, encoder_ms = 0, decoder_ms = 0; };
   const Timings& last_timings() const { return timings_; }

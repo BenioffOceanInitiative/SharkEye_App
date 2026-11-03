@@ -2,7 +2,9 @@
 #import "SKEngine.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <VideoToolbox/VideoToolbox.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,55 @@
 @end
 @implementation SKVideoProbe
 @end
+
+namespace {
+
+// Scales preview frames into small buffers of their own. The screen shows the preview at well
+// under 1K, and handing Flutter the decoder's buffer would keep a full-resolution frame (64 MB at
+// 5.3K) alive for as long as it's on screen, including under SAM's peak.
+class PreviewScaler {
+ public:
+  ~PreviewScaler() {
+    if (session_) {
+      VTPixelTransferSessionInvalidate(session_);
+      CFRelease(session_);
+    }
+    if (pool_) CFRelease(pool_);
+  }
+
+  // Returns a +1 buffer, or nullptr if the frame couldn't be scaled (the preview just skips it).
+  CVPixelBufferRef Scale(CVPixelBufferRef source) {
+    const size_t w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source);
+    if (!session_ && VTPixelTransferSessionCreate(kCFAllocatorDefault, &session_) != noErr) return nullptr;
+    if (!pool_) {
+      const double s = std::min(1.0, static_cast<double>(kMaxLongSide) / std::max(w, h));
+      NSDictionary* attrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferWidthKey : @(std::max<size_t>(2, static_cast<size_t>(w * s) & ~size_t{1})),
+        (id)kCVPixelBufferHeightKey : @(std::max<size_t>(2, static_cast<size_t>(h * s) & ~size_t{1})),
+        (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (id)kCVPixelBufferMetalCompatibilityKey : @YES,
+      };
+      if (CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, (__bridge CFDictionaryRef)attrs, &pool_) != kCVReturnSuccess) {
+        return nullptr;
+      }
+    }
+    CVPixelBufferRef scaled = nullptr;
+    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool_, &scaled) != kCVReturnSuccess) return nullptr;
+    if (VTPixelTransferSessionTransferImage(session_, source, scaled) != noErr) {
+      CVPixelBufferRelease(scaled);
+      return nullptr;
+    }
+    return scaled;
+  }
+
+ private:
+  static constexpr size_t kMaxLongSide = 960;
+  VTPixelTransferSessionRef session_ = nullptr;
+  CVPixelBufferPoolRef pool_ = nullptr;
+};
+
+}  // namespace
 
 static NSError* SKError(const std::exception& e) {
   return [NSError errorWithDomain:@"SharkEye"
@@ -125,8 +176,13 @@ static NSError* SKError(const std::exception& e) {
     cb.on_progress = [progress](int64_t s, int64_t cur, int64_t tot, int sharks, const char* st) {
       progress(s, cur, tot, sharks, @(st));
     };
-    cb.on_preview = [preview](const sharkeye::Frame& f) {
-      if (f.native_handle) preview(static_cast<CVPixelBufferRef>(f.native_handle));
+    auto scaler = std::make_shared<PreviewScaler>();
+    cb.on_preview = [preview, scaler](const sharkeye::Frame& f) {
+      if (!f.native_handle) return;
+      CVPixelBufferRef scaled = scaler->Scale(static_cast<CVPixelBufferRef>(f.native_handle));
+      if (!scaled) return;
+      preview(scaled);
+      CVPixelBufferRelease(scaled);
     };
     cb.on_preview_detections = [detections](const sharkeye::Frame& f,
                                             const std::vector<sharkeye::Detection>& dets) {

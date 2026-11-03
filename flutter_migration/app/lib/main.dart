@@ -57,6 +57,8 @@ Future<void> main() async {
   // The macOS app runs unsandboxed (results/ lives beside the repo in dev), so file_picker's
   // sandbox-entitlement check would wrongly block its dialogs. No-op on other platforms.
   if (Platform.isMacOS) await FilePicker.skipEntitlementsChecks();
+  // Only help-page and asset images use this cache; clips manage their own (frame_player.dart).
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 32 * 1024 * 1024;
   final settings = await AppSettings.load();
   runApp(SharkEyeApp(settings: settings));
 }
@@ -129,6 +131,7 @@ class _AppShellState extends State<AppShell> {
   Future<void> _startup() async {
     // Load + warm up the models on a background thread AFTER the window is shown.
     _engine.load();
+    HomePageState.clearPickedVideoCopies(); // nothing is queued yet; drop any left by a crash
     final autorun = devHook('SHARKEYE_AUTORUN');
     final startPage = devHook('SHARKEYE_START_PAGE');
     final shot = devHook('SHARKEYE_SCREENSHOT');

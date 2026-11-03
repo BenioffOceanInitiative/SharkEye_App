@@ -216,7 +216,7 @@ These block or reshape the work below. Write the answer into this file when you 
   drone clip can be several GB, so that costs time and disk.
 - **Fix.**
   - Show a progress indicator during import (`onFileLoading`).
-  - Call `FilePicker.clearTemporaryFiles()` after a batch finishes or is cancelled.
+  - Done: temp copies are cleared at launch and after a run is reviewed.
   - Consider opening files in place via security-scoped bookmarks to avoid the copy.
 - **Done when** a 2 GB clip can be imported and processed without filling storage with leftovers.
 
@@ -233,10 +233,9 @@ These block or reshape the work below. Write the answer into this file when you 
   the outcome matches §1.
 
 ### 4.5 Memory [agent → you]
-- **Done:** the pipeline fits on a 4 GB A12X iPad, peaking at 1,689 MB on a 54 s, 10-track 5.5K
-  stress clip against a limit of about 3 GB. See `docs/MEMORY_PROFILE.md` § Native pipeline.
-- Dispose `ui.Image`s and codecs in `frame_player.dart` and `frame_line_editor.dart`, and decode
-  masks and stills at display size. Measure Review on the device.
+- **Done:** the pipeline fits on a 4 GB A12X iPad, peaking at 1,205 MB on a 54 s, 10-track 5.5K
+  stress clip against a limit of about 3 GB. Review holds at about 390 MB. See
+  `docs/MEMORY_PROFILE.md` § Native pipeline.
 - **[you]** Run real 5.3K footage and a multi-video batch on the iPad and watch the `[mem]` lines.
 - Add the `com.apple.developer.kernel.increased-memory-limit` entitlement only for extra margin
   on larger iPads. It can't add much on a 4 GB one.

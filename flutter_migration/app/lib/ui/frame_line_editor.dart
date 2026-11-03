@@ -97,14 +97,21 @@ class _FrameLineEditorState extends State<FrameLineEditor> {
   void _onSettings() => setState(() {});
 
   Future<void> _decode() async {
+    // Full resolution on purpose: this screen exists to place points precisely when zoomed in.
     final codec = await ui.instantiateImageCodec(widget.imageBytes);
     final frame = await codec.getNextFrame();
-    if (mounted) setState(() => _image = frame.image);
+    codec.dispose();
+    if (mounted) {
+      setState(() => _image = frame.image);
+    } else {
+      frame.image.dispose();
+    }
   }
 
   @override
   void dispose() {
     widget.settings.removeListener(_onSettings);
+    _image?.dispose();
     _altitude.dispose();
     _focus.dispose();
     super.dispose();

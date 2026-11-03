@@ -6,7 +6,8 @@
 // decoded ahead and restarts there. The sampler's frame selection is unchanged — it still
 // filters by its own `want_` index — this only moves decode off the critical path.
 //
-// Memory: at most `depth` emitted frames are held (2 by default; ~67 MB each at 5.3K BGRA).
+// Memory: at most `depth` emitted frames are held (1 by default; 64 MB at 5.3K BGRA). One is
+// enough because decoding is several times faster than detection.
 // In dense mode frames the sampler would skip (between strides) are released immediately
 // on the decode thread instead of being queued.
 #pragma once
@@ -22,7 +23,7 @@ namespace sharkeye {
 
 class PrefetchingFrameSource final : public FrameSource {
  public:
-  PrefetchingFrameSource(FrameSource& inner, int dense_stride, size_t depth = 2);
+  PrefetchingFrameSource(FrameSource& inner, int dense_stride, size_t depth = 1);
   ~PrefetchingFrameSource() override;
 
   VideoInfo Info() const override { return info_; }

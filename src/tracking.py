@@ -424,7 +424,6 @@ class CustomTracker:
             'best_length': length,
             'best_pos': (x, y, w, h),   # box at the highest-confidence frame; what SAM segments
             'segmentation_duration': 0.0,  # set when SAM runs in save_best_frames (mass_prediction CSV reads it)
-            'longest_frame': frame,
             'longest_conf': confidence, 
             'longest_timestamp': timestamp,
             'longest_length': length,            
@@ -475,7 +474,6 @@ class CustomTracker:
 
         if confidence > .8 and length > track['longest_length']:
             track['longest_conf'] = confidence
-            track['longest_frame'] = frame  # fresh un-mutated buffer; no copy needed
             track['longest_timestamp'] = timestamp
             track['longest_length'] = length
 
@@ -525,8 +523,8 @@ class CustomTracker:
             num_frames = len(track['positions'])
             avg_confidence = np.mean(track['confidences'])
 
-            # Priority 2: segment the HIGHEST-CONFIDENCE frame, not longest_frame.
-            # longest_frame is chosen by max bbox length gated at conf>0.8, which defaults
+            # Priority 2: segment the HIGHEST-CONFIDENCE frame, not the longest-box frame.
+            # The longest-box frame is chosen by max bbox length gated at conf>0.8, which defaults
             # to the ENTRY frame when a track never crosses 0.8 (e.g. a faint shark that
             # peaks at 0.79) and otherwise picks the frame with the largest/noisiest box.
             # best_* is the clearest view of the animal -> best mask + most reliable length.

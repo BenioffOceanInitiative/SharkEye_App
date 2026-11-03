@@ -164,13 +164,13 @@ void SamSegmenter::Unload() {
   decoder_ = Ort::Session{nullptr};
 }
 
-std::vector<uint8_t> SamSegmenter::Segment(const Frame& frame, float x1, float y1, float x2,
-                                           float y2) {
-  using Clock = std::chrono::steady_clock;
-  auto ms_since = [](Clock::time_point t) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
-  };
-  auto t0 = Clock::now();
+using SamClock = std::chrono::steady_clock;
+static double SamMsSince(SamClock::time_point t) {
+  return std::chrono::duration<double, std::milli>(SamClock::now() - t).count();
+}
+
+SamSegmenter::Input SamSegmenter::Preprocess(const Frame& frame) {
+  const auto t0 = SamClock::now();
 
   // Encoder: RGB, long side -> 1024, ImageNet-normalized, zero-padded to 1024x1024.
   constexpr int kSam = 1024;
@@ -181,7 +181,12 @@ std::vector<uint8_t> SamSegmenter::Segment(const Frame& frame, float x1, float y
 
   static const float mean[3] = {123.675f, 116.28f, 103.53f};
   static const float stdv[3] = {58.395f, 57.12f, 57.375f};
-  std::vector<float> img(3 * kSam * kSam, 0.f);
+  Input input;
+  input.scale = s;
+  input.width = frame.width;
+  input.height = frame.height;
+  std::vector<float>& img = input.image;
+  img.assign(3 * kSam * kSam, 0.f);
   for (int y = 0; y < rh; ++y)
     for (int x = 0; x < rw; ++x) {
       const uint8_t* px = resized.data.data() + (static_cast<size_t>(y) * rw + x) * 4;
@@ -190,23 +195,29 @@ std::vector<uint8_t> SamSegmenter::Segment(const Frame& frame, float x1, float y
         img[c * kSam * kSam + y * kSam + x] = (rgb[c] - mean[c]) / stdv[c];
     }
 
+  timings_.preprocess_ms = SamMsSince(t0);
+  return input;
+}
+
+std::vector<uint8_t> SamSegmenter::Segment(Input input, float x1, float y1, float x2, float y2) {
+  constexpr int kSam = 1024;
+  const float s = input.scale;
+  auto t0 = SamClock::now();
   auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
   std::array<int64_t, 4> ishape{1, 3, kSam, kSam};
-  auto img_t = Ort::Value::CreateTensor<float>(mem, img.data(), img.size(), ishape.data(), 4);
+  auto img_t = Ort::Value::CreateTensor<float>(mem, input.image.data(), input.image.size(), ishape.data(), 4);
   const char* enc_in[] = {"image"};
   const char* enc_out[] = {"image_embeddings"};
-  timings_.preprocess_ms = ms_since(t0);
-  t0 = Clock::now();
   auto emb = encoder_.Run(Ort::RunOptions{nullptr}, enc_in, &img_t, 1, enc_out, 1);
-  timings_.encoder_ms = ms_since(t0);
-  t0 = Clock::now();
+  timings_.encoder_ms = SamMsSince(t0);
+  t0 = SamClock::now();
 
   // Decoder: box prompt = two corner points with labels 2 and 3 (SAM convention).
   std::array<float, 4> coords{x1 * s, y1 * s, x2 * s, y2 * s};
   std::array<float, 2> labels{2.f, 3.f};
   std::vector<float> mask_in(256 * 256, 0.f);
   std::array<float, 1> has_mask{0.f};
-  std::array<float, 2> orig{static_cast<float>(frame.height), static_cast<float>(frame.width)};
+  std::array<float, 2> orig{static_cast<float>(input.height), static_cast<float>(input.width)};
 
   std::array<int64_t, 3> cshape{1, 2, 2};
   std::array<int64_t, 2> lshape{1, 2};
@@ -224,11 +235,11 @@ std::vector<uint8_t> SamSegmenter::Segment(const Frame& frame, float x1, float y
                           "mask_input", "has_mask_input", "orig_im_size"};
   const char* dec_out[] = {"masks"};
   auto masks = decoder_.Run(Ort::RunOptions{nullptr}, dec_in, dec_inputs.data(), 6, dec_out, 1);
-  timings_.decoder_ms = ms_since(t0);
+  timings_.decoder_ms = SamMsSince(t0);
 
   // masks: [1, 1, H, W] logits at original resolution.
   const float* m = masks[0].GetTensorData<float>();
-  std::vector<uint8_t> out(static_cast<size_t>(frame.width) * frame.height);
+  std::vector<uint8_t> out(static_cast<size_t>(input.width) * input.height);
   for (size_t i = 0; i < out.size(); ++i) out[i] = m[i] > 0.f ? 255 : 0;
   return out;
 }

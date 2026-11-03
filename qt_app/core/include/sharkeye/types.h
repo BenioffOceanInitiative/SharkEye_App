@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sharkeye {
@@ -55,6 +56,20 @@ class FrameSource {
   virtual void SetKeyframesOnly(bool keyframes_only) = 0;
   // Decode the next frame in the current mode. Returns false at end of stream.
   virtual bool Next(Frame* out) = 0;
+  // Decode one frame by index, holding as little as possible. Returns the frame at that index, or
+  // the nearest one the decoder produced, so check out->index. False if it produced nothing.
+  virtual bool DecodeExact(int64_t index, Frame* out) {
+    SetKeyframesOnly(false);
+    if (!SeekToKeyframeAtOrBefore(index)) return false;
+    Frame f;
+    bool got = false;
+    while (Next(&f)) {
+      got = true;
+      if (f.index >= index) break;
+    }
+    if (got) *out = std::move(f);
+    return got;
+  }
   // Optional: free the decoder's buffer pool before a memory-heavy stage. Frames already handed
   // out stay valid. The next SeekToKeyframeAtOrBefore() brings the decoder back.
   virtual void ReleaseDecoder() {}

@@ -35,6 +35,20 @@ void BlendMask(Image& rgb, const std::vector<uint8_t>& mask, uint8_t r, uint8_t 
 
 // Port of segmentation_model.find_pixel_length: largest 8-connected region -> convex hull
 // -> max pairwise distance between hull points.
+// Smallest rectangle holding every set mask pixel (x1/y1 exclusive), or empty() if none.
+struct MaskBox {
+  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  bool empty() const { return x1 <= x0 || y1 <= y0; }
+  int width() const { return x1 - x0; }
+  int height() const { return y1 - y0; }
+};
+MaskBox FindMaskBox(const std::vector<uint8_t>& mask, int w, int h);
+
+// Copy a rectangle out of an image, and back in. Lets an overlay be drawn in place and undone
+// without holding a second full-resolution copy.
+Image CopyRect(const Image& img, const MaskBox& box);
+void PasteRect(Image& img, const Image& patch, const MaskBox& box);
+
 double FindPixelLength(const std::vector<uint8_t>& mask, int width, int height);
 
 }  // namespace sharkeye

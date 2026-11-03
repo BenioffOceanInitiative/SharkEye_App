@@ -317,6 +317,18 @@ class HomePageState extends State<HomePage> {
       _videos.clear();
       _pendingStart = false;
     });
+    clearPickedVideoCopies();
+  }
+
+  /// On iPad the picker copies each video into the app's temp folder. Once nothing is queued those
+  /// copies, which can be several GB each, are just using up storage.
+  static Future<void> clearPickedVideoCopies() async {
+    if (!Platform.isIOS) return;
+    try {
+      await FilePicker.clearTemporaryFiles();
+    } catch (e) {
+      debugPrint('[sharkeye] Could not clear picked video copies: $e');
+    }
   }
 
   // ---- UI ------------------------------------------------------------------------------------

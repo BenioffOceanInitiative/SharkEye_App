@@ -5,7 +5,6 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:sharkeye_native/sharkeye_native.dart';
 
@@ -248,7 +247,7 @@ class ReviewPageState extends State<ReviewPage> {
       }
       final frames = cache.listSync().whereType<File>().map((f) => f.path).where((f) => f.endsWith('.jpg')).toList()..sort();
       if (frames.isEmpty) return null;
-      final size = _stillSize(frames.first) ?? (0, 0);
+      final size = await imageFileSize(frames.first) ?? (0, 0);
       return _store.clipFromFrames(frames, size.$1, size.$2, row.sidecarDir);
     } catch (e) {
       debugPrint('[review] could not decode $mp4: $e');
@@ -519,14 +518,6 @@ class ReviewPageState extends State<ReviewPage> {
 
   // ---- frame line editor ------------------------------------------------------------------------
 
-  (int, int)? _stillSize(String path) {
-    try {
-      final info = img.JpegDecoder().startDecode(File(path).readAsBytesSync());
-      if (info != null && info.width > 0) return (info.width, info.height);
-    } catch (_) {}
-    return null;
-  }
-
   Future<void> openFrameEditor() async {
     final row = _current;
     if (row == null) return;
@@ -534,7 +525,8 @@ class ReviewPageState extends State<ReviewPage> {
     final drone = row.drone ?? (settings.lastDroneType.isEmpty ? null : settings.lastDroneType);
     final altitude = row.altitude;
     final stillExists = File(row.framePath).existsSync();
-    final capture = stillExists ? _stillSize(row.framePath) : null;
+    final capture = stillExists ? await imageFileSize(row.framePath) : null;
+    if (!mounted) return;
     Uint8List? bytes;
     if (_maskActive || _player.mode != PlaybackMode.frames) {
       if (!stillExists) return showMessage(context, 'Alert', 'Error: No frame available to edit');

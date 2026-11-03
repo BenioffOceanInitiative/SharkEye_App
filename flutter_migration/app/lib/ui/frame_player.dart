@@ -1,5 +1,7 @@
 // Review clip player (FramePlayer + _JpegFrameSequence): the shark_frames/<video>_<id>/
-// JPEGs are kept as files and decoded on demand with a small cache + one-ahead prefetch.
+// JPEGs are kept as files and decoded on demand with a very small cache + one-ahead prefetch.
+// Decoded images are native memory the Dart GC can't see, so they are disposed explicitly as soon
+// as they leave the cache: at 10 fps a 1080p clip decodes 83 MB per second.
 // Boxes, confidence and the SAM mask are drawn at paint time, never baked into the pixels,
 // so they can be toggled and recolored live. Three backends: "frames" (clip), "static"
 // (short clips below playback_min_frames, or a still fallback) and "empty".
@@ -17,7 +19,65 @@ enum PlaybackMode { frames, static, empty }
 /// Clips are written at 10 fps (encode_track_clips), so one frame per 100 ms is 1x.
 const baseIntervalMs = 100;
 
-class FramePlayerController extends ChangeNotifier {
+/// On-screen frame, the next one, and the one before it for stepping back. 8 MB each at 1080p.
+const _maxCachedFrames = 3;
+
+/// Masks and stills are written at source resolution (63 MB decoded at 5.3K). The clip frames they
+/// sit beside are at most 1080p, so they are decoded to match.
+const _maxStillLongSide = 1920;
+
+/// Legacy GIFs have no per-frame files, so every frame stays decoded while the clip is open: 100
+/// frames at this size hold about 90 MB, against 830 MB at 1080p.
+const _maxGifLongSide = 640;
+
+/// Decode an image file, shrinking it if a long side limit is given and it is larger. Null if the
+/// file can't be read. The caller owns the returned image and must dispose it.
+Future<ui.Image?> _decodeImageFile(String path, {int? maxLongSide}) async {
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  try {
+    buffer = await ui.ImmutableBuffer.fromFilePath(path);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final (w, h) = _fitLongSide(descriptor.width, descriptor.height, maxLongSide);
+    codec = await descriptor.instantiateCodec(targetWidth: w, targetHeight: h);
+    return (await codec.getNextFrame()).image;
+  } catch (_) {
+    return null;
+  } finally {
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+(int, int) _fitLongSide(int w, int h, int? maxLongSide) {
+  final long = w > h ? w : h;
+  if (maxLongSide == null || long <= maxLongSide) return (w, h);
+  return ((w * maxLongSide / long).round().clamp(1, w), (h * maxLongSide / long).round().clamp(1, h));
+}
+
+/// Pixel size of an image file from its header, without decoding it. Null if it can't be read.
+Future<(int, int)?> imageFileSize(String path) async {
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  try {
+    buffer = await ui.ImmutableBuffer.fromFilePath(path);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    return (descriptor.width, descriptor.height);
+  } catch (_) {
+    return null;
+  } finally {
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+class FramePlayerController extends ChangeNotifier with WidgetsBindingObserver {
+  FramePlayerController() {
+    WidgetsBinding.instance.addObserver(this);
+  }
+
   List<ClipFrame> _frames = const [];
   int _index = 0;
   double _speed = 1.0;
@@ -26,8 +86,7 @@ class FramePlayerController extends ChangeNotifier {
   int? _longestIndex;
   ui.Image? _current;
   int _currentIndex = -1;
-  final Map<int, ui.Image> _cache = {};
-  final List<int> _cacheOrder = [];
+  final Map<int, ui.Image> _cache = {}; // insertion order is least to most recently used
   int _generation = 0;
   Future<void>? _prefetch;
 
@@ -35,20 +94,24 @@ class FramePlayerController extends ChangeNotifier {
   int? _staticFrameIndex; // which clip frame the still shows (short clips)
   String? _message;
 
+  String? _maskPath; // decoded the first time the mask is shown
   ui.Image? _mask;
   bool _showMask = false;
   bool showBoxes = true;
   bool showConfidence = true;
   Color boxColor = const Color(0xFFFF601F);
 
-  PlaybackMode get mode => _frames.isNotEmpty ? PlaybackMode.frames : (_static != null ? PlaybackMode.static : PlaybackMode.empty);
+  PlaybackMode get mode {
+    if (_static != null && (!_playableOverride || _frames.isEmpty)) return PlaybackMode.static;
+    return _frames.isNotEmpty ? PlaybackMode.frames : PlaybackMode.empty;
+  }
   int get count => _frames.length;
   int get index => _index;
   bool get isPlaying => _timer != null;
   double get speed => _speed;
   int? get longestIndex => _longestIndex;
   String? get message => _message;
-  bool get hasMask => _mask != null && _longestIndex != null;
+  bool get hasMask => _maskPath != null && _longestIndex != null;
   bool get maskVisible => _showMask;
   bool get showingMask => _showMask && _mask != null && mode == PlaybackMode.frames && _index == _longestIndex;
   ui.Image? get currentImage => mode == PlaybackMode.static ? _static : _current;
@@ -86,15 +149,28 @@ class FramePlayerController extends ChangeNotifier {
     _index = 0;
     _current = null;
     _currentIndex = -1;
-    _cache.clear();
-    _cacheOrder.clear();
-    _static = null;
+    _releaseImages();
     _staticFrameIndex = null;
     _message = null;
-    _mask = null;
+    _maskPath = null;
     _showMask = false;
     _longestIndex = null;
+    _playableOverride = true;
     notifyListeners();
+  }
+
+  /// Dispose every decoded image. Painters drop theirs on the rebuild that follows, before any
+  /// repaint, and pictures already drawn keep their own reference to the pixels.
+  void _releaseImages() {
+    // A set, because a GIF's still can also be one of its frames.
+    final images = <ui.Image>{..._cache.values, ..._gifImages, if (_static != null) _static!, if (_mask != null) _mask!};
+    _cache.clear();
+    _gifImages = const [];
+    _static = null;
+    _mask = null;
+    for (final image in images) {
+      image.dispose();
+    }
   }
 
   void showText(String message) {
@@ -112,10 +188,7 @@ class FramePlayerController extends ChangeNotifier {
     _frameWidth = clip.frameWidth;
     _frameHeight = clip.frameHeight;
     _longestIndex = clip.longestIndex;
-    if (maskPath != null && File(maskPath).existsSync()) {
-      _mask = await _decodeFile(maskPath);
-      if (gen != _generation) return;
-    }
+    if (maskPath != null && File(maskPath).existsSync()) _maskPath = maskPath;
     if (_frames.isEmpty) {
       _message = 'Clip not found or empty';
       notifyListeners();
@@ -124,15 +197,13 @@ class FramePlayerController extends ChangeNotifier {
     if (_frames.length < playbackMinFrames) {
       final mid = _frames.length ~/ 2;
       final img = await _decodeFile(_frames[mid].path);
-      if (gen != _generation) return;
+      if (gen != _generation) {
+        img?.dispose();
+        return;
+      }
       _staticFrameIndex = mid;
       _static = img;
-      final keep = _frames;
-      _frames = const []; // static mode, but keep the box list for the still
-      _frames = keep;
-      _static = img;
-      _staticFrameIndex = mid;
-      // Represent "static" by clearing the playable sequence but remembering the frames.
+      // Static mode, but the frames stay so the still can draw its box.
       _playableOverride = false;
       notifyListeners();
       return;
@@ -155,17 +226,21 @@ class FramePlayerController extends ChangeNotifier {
     await clear();
     final gen = _generation;
     try {
-      final codec = await ui.instantiateImageCodec(File(path).readAsBytesSync());
-      final n = codec.frameCount;
-      final images = <ui.Image>[];
-      for (var i = 0; i < n; i++) {
-        images.add((await codec.getNextFrame()).image);
+      final images = await _decodeGifFrames(path);
+      if (gen != _generation) {
+        for (final image in images) {
+          image.dispose();
+        }
+        return;
       }
-      if (gen != _generation) return;
       if (images.isEmpty) {
         _message = 'Clip not found or empty:\n${path.split(Platform.pathSeparator).last}';
       } else if (images.length < playbackMinFrames) {
-        _static = images[images.length ~/ 2];
+        final mid = images.length ~/ 2;
+        _static = images[mid];
+        for (var i = 0; i < images.length; i++) {
+          if (i != mid) images[i].dispose();
+        }
       } else {
         _gifImages = images;
         _frames = [for (var i = 0; i < images.length; i++) ClipFrame(path: '')];
@@ -184,12 +259,29 @@ class FramePlayerController extends ChangeNotifier {
 
   List<ui.Image> _gifImages = const [];
 
+  static Future<List<ui.Image>> _decodeGifFrames(String path) async {
+    final buffer = await ui.ImmutableBuffer.fromFilePath(path);
+    final descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final (w, h) = _fitLongSide(descriptor.width, descriptor.height, _maxGifLongSide);
+    final codec = await descriptor.instantiateCodec(targetWidth: w, targetHeight: h);
+    try {
+      return [for (var i = 0; i < codec.frameCount; i++) (await codec.getNextFrame()).image];
+    } finally {
+      codec.dispose();
+      descriptor.dispose();
+      buffer.dispose();
+    }
+  }
+
   /// set_static_pixmap: show a still (e.g. frames/<video>_<id>.jpg when no clip exists).
   Future<void> loadStill(String path, {String? message}) async {
     await clear();
     final gen = _generation;
-    final img = File(path).existsSync() ? await _decodeFile(path) : null;
-    if (gen != _generation) return;
+    final img = File(path).existsSync() ? await _decodeImageFile(path, maxLongSide: _maxStillLongSide) : null;
+    if (gen != _generation) {
+      img?.dispose();
+      return;
+    }
     _static = img;
     _message = img == null ? (message ?? 'Video not found') : message;
     notifyListeners();
@@ -237,7 +329,27 @@ class FramePlayerController extends ChangeNotifier {
       pause();
       seek(_longestIndex!);
     }
+    if (visible && _mask == null && _maskPath != null) _loadMask();
     notifyListeners();
+  }
+
+  Future<void> _loadMask() async {
+    final gen = _generation;
+    final mask = await _decodeImageFile(_maskPath!, maxLongSide: _maxStillLongSide);
+    if (gen != _generation || _mask != null) {
+      mask?.dispose();
+      return;
+    }
+    _mask = mask;
+    notifyListeners();
+  }
+
+  /// The system is short on memory: keep only what's on screen.
+  @override
+  void didHaveMemoryPressure() {
+    for (final index in _cache.keys.toList()) {
+      if (index != _currentIndex) _cache.remove(index)?.dispose();
+    }
   }
 
   /// JPEG bytes of the frame on screen (for the line editor), or null.
@@ -275,14 +387,19 @@ class FramePlayerController extends ChangeNotifier {
       return;
     }
     final gen = _generation;
-    final cached = _cache[i];
+    final cached = _cache.remove(i);
     if (cached != null) {
+      _cache[i] = cached; // now the most recently used
       _current = cached;
       _currentIndex = i;
       notifyListeners();
     } else {
       final img = await _decodeFile(_frames[i].path);
-      if (gen != _generation || img == null) return;
+      if (img == null) return;
+      if (gen != _generation) {
+        img.dispose();
+        return;
+      }
       _remember(i, img);
       if (_index == i) {
         _current = img;
@@ -294,35 +411,39 @@ class FramePlayerController extends ChangeNotifier {
     final next = (i + 1) % _frames.length;
     if (!_cache.containsKey(next) && _prefetch == null) {
       _prefetch = _decodeFile(_frames[next].path).then((img) {
-        if (gen == _generation && img != null) _remember(next, img);
+        if (gen == _generation && img != null) {
+          _remember(next, img);
+        } else {
+          img?.dispose();
+        }
         _prefetch = null;
       });
     }
   }
 
   void _remember(int i, ui.Image img) {
+    _cache.remove(i)?.dispose(); // two decodes of one frame can race; the on-screen one is replaced
     _cache[i] = img;
-    _cacheOrder.remove(i);
-    _cacheOrder.add(i);
-    while (_cacheOrder.length > 8) {
-      final old = _cacheOrder.removeAt(0);
-      if (old != _currentIndex) _cache.remove(old);
+    if (_currentIndex == i) {
+      _current = img;
+      notifyListeners(); // the old image is gone, so no painter may keep it
+    }
+    while (_cache.length > _maxCachedFrames) {
+      final oldest = _cache.keys.firstWhere((k) => k != _currentIndex && k != i, orElse: () => -1);
+      if (oldest < 0) break;
+      _cache.remove(oldest)!.dispose();
     }
   }
 
-  static Future<ui.Image?> _decodeFile(String path) async {
-    try {
-      final bytes = await File(path).readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      return (await codec.getNextFrame()).image;
-    } catch (_) {
-      return null;
-    }
-  }
+  static Future<ui.Image?> _decodeFile(String path) => _decodeImageFile(path);
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _stopTimer();
+    _generation++; // decodes still running dispose their results
+    _current = null;
+    _releaseImages();
     super.dispose();
   }
 }

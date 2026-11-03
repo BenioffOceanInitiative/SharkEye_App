@@ -15,8 +15,12 @@ from pathlib import Path
 
 try:
     from segmentation.segmentation_utility import show_mask, show_box
+    from segmentation.sam_attention import use_low_memory_attention
 except Exception as e:
     from segmentation_utility import show_mask, show_box
+    from sam_attention import use_low_memory_attention
+
+use_low_memory_attention()
 
 from scipy.spatial.distance import euclidean
 from scipy.spatial import ConvexHull

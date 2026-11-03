@@ -22,6 +22,7 @@ AVFrameSource::AVFrameSource(const std::string& path) {
   info_.fps = track_.nominalFrameRate;
   info_.total_frames = static_cast<int64_t>(CMTimeGetSeconds(asset_.duration) * info_.fps);
   format_ = (__bridge_retained CMVideoFormatDescriptionRef)track_.formatDescriptions.firstObject;
+  reorder_depth_ = track_.requiresFrameReordering ? kReorderDepth : 1;
 
   if (!CreateSession()) throw std::runtime_error("VTDecompressionSessionCreate failed");
 
@@ -138,9 +139,43 @@ Frame AVFrameSource::MakeFrame(CVPixelBufferRef pb, CMTime pts) const {
   return f;
 }
 
+bool AVFrameSource::DecodeExact(int64_t index, Frame* out) {
+  if (!SeekToKeyframeAtOrBefore(index)) return false;
+  // Decode order is fine here: every frame except the target is released as soon as it arrives,
+  // so this holds one frame however the stream is reordered. The target may be the sync sample
+  // that starts the next GOP, because the seek can land just before it. Only a sync sample past
+  // the target means it isn't coming, and then the closest frame seen so far is returned.
+  auto frame_index = [this](CMTime pts) { return std::llround(CMTimeGetSeconds(pts) * info_.fps); };
+  Pending best{kCMTimeInvalid, nullptr};
+  for (;;) {
+    CMSampleBufferRef sample = [output_ copyNextSampleBuffer];
+    if (!sample) break;
+    if (best.pb && IsSync(sample) && frame_index(CMSampleBufferGetPresentationTimeStamp(sample)) > index) {
+      CFRelease(sample);
+      break;
+    }
+    DecodeSample(sample);
+    CFRelease(sample);
+    for (const Pending& p : reorder_) {
+      const auto distance = std::llabs(frame_index(p.pts) - index);
+      if (!best.pb || distance < std::llabs(frame_index(best.pts) - index)) {
+        if (best.pb) CVPixelBufferRelease(best.pb);
+        best = p;
+      } else {
+        CVPixelBufferRelease(p.pb);
+      }
+    }
+    reorder_.clear();
+    if (best.pb && frame_index(best.pts) == index) break;
+  }
+  if (!best.pb) return false;
+  *out = MakeFrame(best.pb, best.pts);  // takes over our retain
+  return true;
+}
+
 bool AVFrameSource::Next(Frame* out) {
   // Fill the reorder buffer until we can safely emit the earliest-PTS frame.
-  while (!eos_ && reorder_.size() < (keyframes_only_ ? 1 : kReorderDepth)) {
+  while (!eos_ && reorder_.size() < (keyframes_only_ ? 1 : reorder_depth_)) {
     CMSampleBufferRef sample = [output_ copyNextSampleBuffer];
     if (!sample) {
       eos_ = true;
