@@ -115,6 +115,31 @@ binaries += collect_dynamic_libs("torch")
 # but is the thing to verify in the built bundle before making keyframe sampling default.
 binaries += collect_dynamic_libs("av")
 
+# torchvision's C++ ops (nms, roi_align, ...) live in a native library that is loaded
+# indirectly via torch.ops.load_library(), so PyInstaller's import analysis never sees
+# it. The stock hook only hidden-imports `torchvision._C`, but newer torchvision
+# (>= 0.29) renamed it to `_C_stable.so` / `image_stable.so`, so nothing got bundled
+# and the app died at import with "operator torchvision::nms does not exist".
+# Collect every native lib in the package by file suffix so the name doesn't matter.
+import importlib.util
+
+_tv_spec = importlib.util.find_spec("torchvision")
+_tv_dir = Path(_tv_spec.origin).parent
+_tv_native = [
+    p for p in _tv_dir.rglob("*")
+    if p.is_file() and p.suffix.lower() in (".so", ".pyd", ".dll", ".dylib")
+]
+if not any(p.name.startswith("_C") for p in _tv_native):
+    raise SystemExit(
+        f"torchvision native ops library (_C*.so/.pyd) not found in {_tv_dir}; "
+        "the built app would crash at startup."
+    )
+binaries += [
+    (str(p), str(Path("torchvision") / p.parent.relative_to(_tv_dir)))
+    for p in _tv_native
+]
+print("SharkEye bundling torchvision native libs:", [p.name for p in _tv_native])
+
 # ---------- icon ----------
 if sys.platform.startswith("win"):
     icon_file = str(HERE / "assets" / "logo" / "SharkEye.ico")
