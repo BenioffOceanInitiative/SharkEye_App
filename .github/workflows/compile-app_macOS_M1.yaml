@@ -8,8 +8,11 @@ on:
 
 jobs:
   build-macos-apple:
-    # macos-14 and newer are Apple Silicon (arm64)
-    runs-on: macos-14
+    # Apple Silicon (arm64). GitHub retired the macos-14 image on 2026-11-02;
+    # macos-15 is the oldest arm64 image still hosted. If this job fails instantly
+    # with "The configuration '...' is not supported", the image was retired:
+    # bump runs-on. See "Build maintenance" in CLAUDE.md.
+    runs-on: macos-15
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"  # ensure arm64 wheels resolve cleanly

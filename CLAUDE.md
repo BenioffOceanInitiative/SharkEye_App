@@ -29,6 +29,18 @@ pyinstaller SharkEye.spec --noconfirm      # bundles model weights + Qt/torch/cv
 ```
 `update_build_in_bucket.py` uploads a built `SharkEye_{macOS_Intel,macOS_Silicon,Windows}_*.zip` to the `sharkeye-app-build` GCS bucket. CI equivalents live in `.github/workflows/` (per-platform compile jobs).
 
+### Build maintenance (things that expire or drift)
+
+The CI builds depend on things outside this repo that change on their own schedule. When a build that used to work starts failing (or the built app crashes on launch) with no code change, check these first:
+
+- **GitHub runner images get retired.** A job that fails instantly with `The configuration '<image>-...' is not supported` means the `runs-on:` image was retired, not that the code broke. Fix: bump `runs-on:` to the oldest image still hosted (smallest jump) and rebuild. Retirements are announced on the [GitHub changelog](https://github.blog/changelog/label/actions/) and in [actions/runner-images](https://github.com/actions/runner-images) with brownouts beforehand. History and known upcoming dates:
+  - `macos-14` retired 2026-11-02 → Silicon build moved to `macos-15`.
+  - `macos-15` / `macos-15-intel` retirement is expected around fall 2027. GitHub has signalled that Intel (x64) macOS runners are being phased out, so the **Intel build may have no hosted runner after that** — check whether a newer Intel image (e.g. `macos-26-intel`) is still offered; otherwise drop the Intel build or use a self-hosted Intel Mac.
+  - `windows-latest` moves to new Windows Server versions without notice in this repo; pin a version if a move breaks the build.
+- **torch and torchvision must be pinned as a matched pair** (`compile-app_macOS_M1.yaml`). `requirements.txt` is unpinned, and `ultralytics` pulls the latest torchvision, which upgrades torch past a torch-only pin. The workflow asserts the installed versions right after install. To upgrade: pick the pair from the [torchvision compatibility table](https://github.com/pytorch/vision#installation), change both the `pip install` line and the assert, rebuild, and launch the built app before releasing. The Intel and Windows workflows are not pinned; Intel is held back only because PyTorch stopped publishing Intel macOS wheels.
+- **torchvision's native ops library is bundled by `SharkEye.spec`, not by PyInstaller's hook.** It is loaded via `torch.ops.load_library()`, which import analysis can't see; torchvision 0.29 renamed it (`_C.so` → `_C_stable.so`) and the stock hook silently bundled nothing, so the app died at startup with `operator torchvision::nms does not exist`. The spec now collects every native lib in the torchvision package by suffix and aborts the build if no `_C*` library is found. If that abort fires after a torchvision upgrade, look at what the new wheel ships in `site-packages/torchvision/` and update the check.
+- **CI does not launch the built app.** A green build only means PyInstaller finished; packaging mistakes like the one above surface only when someone opens the `.app`/`.exe`. Always launch a new build once (from a terminal, to see the traceback) before distributing it.
+
 There is **no test suite** — the `*_test.yml` workflows are build/upload smoke checks, not unit tests.
 
 ## Architecture

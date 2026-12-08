@@ -8,6 +8,10 @@ on:
 
 jobs:
   build-macos-intel:
+    # This image is expected to be retired around fall 2027, and GitHub has signalled
+    # that Intel macOS runners are being phased out. Check whether a newer Intel
+    # image (e.g. macos-26-intel) is still offered before then.
+    # See "Build maintenance" in CLAUDE.md.
     runs-on: macos-15-intel
 
     steps:
