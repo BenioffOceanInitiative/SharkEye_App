@@ -40,9 +40,12 @@ jobs:
         run: |
           set -euxo pipefail
           python -m pip install --upgrade pip wheel
-          # If you use torch, prefer CPU+MPS wheels on Apple Silicon.
-          pip install torch==2.5.1
+          # Pin torch AND torchvision as a matched pair. Pinning torch alone does
+          # nothing: requirements.txt pulls the latest torchvision (via ultralytics),
+          # which then upgrades torch past the pin. Bump both together, deliberately.
+          pip install torch==2.15.0 torchvision==0.29.2
           pip install -r requirements.txt
+          python -c "import torch, torchvision; print('torch', torch.__version__, 'torchvision', torchvision.__version__); assert torch.__version__.startswith('2.15.0') and torchvision.__version__.startswith('0.29.2'), 'torch/torchvision pin was overridden'"
           # Pin setuptools + pyinstaller to a combo verified to boot: newer setuptools
           # removes pkg_resources entirely, so PyInstaller does NOT bundle its
           # pkg_resources runtime hook (which crashes with "module 'pkg_resources'
