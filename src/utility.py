@@ -30,8 +30,9 @@ def get_base_dir():
 def get_user_data_dir():
     """Per-user writable data root (experiments, logs, synced docs).
 
-    Used when the frozen app lives in a non-writable location such as
-    ``C:\\Program Files\\SharkEye``.
+    Used when the frozen app lives somewhere it must not write to: a
+    non-writable location such as ``C:\\Program Files\\SharkEye``, or inside a
+    macOS ``.app`` bundle (always, see ``get_results_dir``).
     """
     if sys.platform.startswith("win"):
         root = os.environ.get("LOCALAPPDATA") or os.path.join(
@@ -77,6 +78,61 @@ def _ensure_writable_dir(path):
     os.remove(probe)
 
 
+def _frozen_exe_is_in_mac_app_bundle():
+    """True when the frozen executable lives inside a macOS ``.app`` bundle."""
+    if sys.platform != "darwin":
+        return False
+    return ".app/Contents/" in os.path.abspath(sys.executable)
+
+
+def _merge_move(src, dst):
+    """Move *src* into *dst* without overwriting anything already at *dst*.
+
+    Directories that exist on both sides are merged entry by entry; a file that
+    already exists at the destination is left where it was (never clobbered).
+    """
+    import shutil
+
+    if not os.path.exists(dst):
+        shutil.move(src, dst)
+        return
+    if os.path.isdir(src) and os.path.isdir(dst):
+        for name in os.listdir(src):
+            _merge_move(os.path.join(src, name), os.path.join(dst, name))
+        try:
+            os.rmdir(src)
+        except OSError:
+            pass
+
+
+_legacy_results_migrated = False
+
+
+def _migrate_legacy_bundle_data(new_root):
+    """One-time move of data that older macOS builds wrote inside the .app bundle.
+
+    Builds before Dec 2026 saved ``results/`` (experiments + logs) and the synced
+    ``docs/`` cache next to the executable in ``SharkEye.app/Contents/MacOS/``.
+    That location is wiped whenever the app is replaced by an update and writing
+    there invalidates the bundle's code signature, so results now live under the
+    per-user data dir. Carry anything left behind across so "Previous Experiments"
+    keeps its history. Best-effort: any failure leaves the old files in place.
+    """
+    global _legacy_results_migrated
+    if _legacy_results_migrated:
+        return
+    _legacy_results_migrated = True
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    for name in ("results", "docs"):
+        legacy = os.path.join(exe_dir, name)
+        if not os.path.isdir(legacy):
+            continue
+        try:
+            _merge_move(legacy, os.path.join(new_root, name))
+        except OSError:
+            pass
+
+
 def get_results_dir():
     if getattr(sys, 'frozen', False):
         candidates = [os.path.join(os.path.dirname(sys.executable), "results")]
@@ -84,6 +140,16 @@ def get_results_dir():
         # elevation; skip it so startup does not PermissionError.
         if _frozen_exe_is_in_program_files():
             candidates = []
+        # Never write inside a macOS .app bundle: the data would be deleted when
+        # the app is updated/replaced, it breaks the code signature, and a
+        # standard user cannot write to /Applications anyway.
+        if _frozen_exe_is_in_mac_app_bundle():
+            candidates = []
+            try:
+                os.makedirs(get_user_data_dir(), exist_ok=True)
+                _migrate_legacy_bundle_data(get_user_data_dir())
+            except OSError:
+                pass
         candidates.append(os.path.join(get_user_data_dir(), "results"))
     else:
         base_dir = os.path.dirname(os.path.abspath(__file__))

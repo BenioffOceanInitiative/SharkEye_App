@@ -1,6 +1,5 @@
 import numpy as np
 import torch
-import matplotlib.pyplot as plt
 import cv2
 import time
 import math
@@ -187,6 +186,7 @@ def run_prediction(
         )
 
     if draw_mask:
+        import matplotlib.pyplot as plt  # lazy: debug-only, slow to import at startup
         plt.figure(figsize=(10, 10))
         plt.imshow(image)
         show_mask(masks[0], plt.gca())
@@ -252,6 +252,7 @@ def find_pixel_length(mask, draw_line=False, viz_name=None):
     max_length = max_dist
     # Visualization
     if draw_line:
+        import matplotlib.pyplot as plt  # lazy: debug-only, slow to import at startup
         fig, ax = plt.subplots(figsize=(8, 8))
         ax.imshow(mask, cmap='gray')  # Show the mask
         if longest_line is not None:

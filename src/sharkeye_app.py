@@ -812,6 +812,17 @@ class HistoricalExperimentsPage(QWidget):
 
             experiment_table.addLayout(experiment_buttons)
 
+            # Results live in a per-user data folder that is hidden in Finder/Explorer
+            # by default, so give users a direct way to get at the raw files.
+            open_folder = QPushButton("Open Results Folder")
+            open_folder.setToolTip(
+                "Open the folder where experiments are saved. "
+                "Select a single experiment first to open just that one."
+            )
+            open_folder.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            open_folder.clicked.connect(self.on_open_results_folder)
+            experiment_table.addWidget(open_folder)
+
             layout.addLayout(experiment_table)
             # Give the experiment_table (index 0) a stretch so the table area grows vertically
             layout.setStretch(0, 1)
@@ -824,6 +835,24 @@ class HistoricalExperimentsPage(QWidget):
                 checked.add(self.historical_experiments_settings.item(r, 1).data(Qt.ItemDataRole.UserRole))
         return checked
             
+    def on_open_results_folder(self):
+        """Open the results folder in Finder/Explorer.
+
+        With exactly one experiment checked, open that experiment's folder;
+        otherwise open the root folder that holds every experiment.
+        """
+        target = Path(get_results_dir())
+        selected = self.find_checked_boxes()
+        if len(selected) == 1:
+            candidate = target / str(next(iter(selected)))
+            if candidate.is_dir():
+                target = candidate
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            QMessageBox.warning(
+                self, "Open Results Folder",
+                f"Could not open the folder automatically. Results are saved in:\n\n{target}",
+            )
+
     def on_export(self):
         selected = self.find_checked_boxes()
         if not selected:
