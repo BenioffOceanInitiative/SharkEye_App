@@ -2703,6 +2703,30 @@ class VideoProcessingWorker(QObject):
         write_detections_csv(tracks, output_dir, tracker, **self._csv_context())
 
 
+class VideoQueueTable(QTableWidget):
+    """The Home video queue: a QTableWidget that shows a hint while it is empty."""
+
+    EMPTY_HINT = "No videos yet.\nClick Select Video(s) to add drone footage."
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.rowCount() == 0:
+            painter = QPainter(self.viewport())
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, self.EMPTY_HINT)
+            painter.end()
+
+
+# Accent for the one primary action on a screen (Home: Process Videos). Palette-relative,
+# so it follows the light/dark theme and the OS accent colour.
+PRIMARY_BUTTON = (
+    "QPushButton#primaryAction { background: palette(highlight); color: palette(highlighted-text);"
+    " border: none; border-radius: 5px; padding: 6px 16px; font-weight: 600; }"
+    "QPushButton#primaryAction:disabled { background: palette(button); color: palette(mid);"
+    " border: 1px solid palette(mid); }"
+)
+
+
 class DraggableListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3570,48 +3594,53 @@ class MainWindow(QMainWindow):
                                                   max(self.drone_select.count() - 2, 0)))
         self._last_drone_index = self.drone_select.currentIndex()
 
-    def setup_home_page(self):
-        layout = QVBoxLayout(self.home_widget)
+    # Widest the Home form grows; beyond this the column stays centred (audit A3).
+    HOME_MAX_CONTENT_WIDTH = 860
 
-        # Select Video(s) button
+    def setup_home_page(self):
+        # A centred column with a maximum width: on a wide window the inputs no longer
+        # stretch to 1800+ px and the video list, not empty space, takes the height.
+        outer = QHBoxLayout(self.home_widget)
+        outer.setContentsMargins(0, 12, 0, 0)
+        column = QWidget()
+        column.setMaximumWidth(self.HOME_MAX_CONTENT_WIDTH)
+        column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        outer.addStretch(1)
+        outer.addWidget(column, 100)
+        outer.addStretch(1)
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        # Select Video(s) and Remove All side by side
+        select_row = QHBoxLayout()
         self.select_videos_button = QPushButton("Select Video(s)")
         self.select_videos_button.clicked.connect(self.select_videos)
-        # self.select_videos_button.clicked.connect(self.update_remove_buttons)
-        # self.select_videos_button.setAlignment(Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(self.select_videos_button)
+        select_row.addWidget(self.select_videos_button, 1)
 
-        # Remove buttons in horizontal layout
-        remove_layout = QHBoxLayout()
         self.remove_all_button = QPushButton("Remove All Videos")
         self.remove_all_button.clicked.connect(self.remove_all_videos)
         self.remove_all_button.setEnabled(False)  # Initially disabled
         self.remove_all_button.setVisible(False)  # Only shown once videos are selected
-        remove_layout.addWidget(self.remove_all_button)
-        layout.addLayout(remove_layout)
+        select_row.addWidget(self.remove_all_button)
+        layout.addLayout(select_row)
 
-        self.video_list = QTableWidget()
+        self.video_list = VideoQueueTable()
         self.video_list.setShowGrid(False)
-        self.video_list.setMaximumHeight(250)
         self.video_list.verticalHeader().setVisible(False)
         self.video_list.horizontalHeader().setVisible(False)
         self.video_list.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.video_list.setMinimumHeight(120)
         
         # Set table headers
         self.video_list.setColumnCount(2)
         
-        # self.video_list.rowCountChanged.connect(self.update_remove_buttons)
         self.video_list.updateInternalOrder = self.update_video_order
-        layout.addWidget(self.video_list)
-        # Video added
-        
-        # buttons
-        # add_video_button = QPushButton()
-        # remove_video_button = QPushButton() 
-        # self.video_list.setCellWidget(row_position, 2, combo)
-        # self.historical_items.setItem(row_position, col, cell)
+        # The list takes the free height (was capped at 250 px with a stretch below it).
+        layout.addWidget(self.video_list, 1)
 
         # Drone Dropdown
         form_layout = QGridLayout()
+        form_layout.setColumnStretch(1, 1)
 
         form_layout.addWidget(QLabel("Select Drone Model:"), 0, 0)
         self.drone_select = QComboBox()
@@ -3631,7 +3660,6 @@ class MainWindow(QMainWindow):
         form_layout.addWidget(self.altitude_input, 1, 1)
 
         # Flight Location
-        
         form_layout.addWidget(QLabel("Enter Flight Location:"), 2, 0)
         last_flight_location = self.settings_obj.value("last_flight_location")
         self.flight_location_input = QLineEdit(last_flight_location) 
@@ -3639,18 +3667,19 @@ class MainWindow(QMainWindow):
         
         form_layout.addWidget(self.flight_location_input, 2, 1)
 
+        layout.addSpacing(8)
         layout.addLayout(form_layout)
+        layout.addSpacing(8)
 
-                   
-
-        # Process Videos button
-        process_layout = QVBoxLayout()
+        # Process Videos: the screen's main action, so it is the default, accented button.
         self.process_button = QPushButton("Process Videos")
+        self.process_button.setObjectName("primaryAction")
+        self.process_button.setStyleSheet(PRIMARY_BUTTON)
+        self.process_button.setDefault(True)
+        self.process_button.setMinimumHeight(36)
         self.process_button.clicked.connect(self.toggle_processing)
         self.process_button.setEnabled(False)  # Initially disabled
-        process_layout.addWidget(self.process_button)
-        layout.addLayout(process_layout)
-        layout.addStretch()
+        layout.addWidget(self.process_button)
 
     def toggle_processing(self):
         if not self.flight_location_input.text():
