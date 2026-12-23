@@ -24,8 +24,8 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QProgressBar, QStackedWidget, QSizePolicy, QMessageBox, QDialog, QLayout, 
                              QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit, QTreeWidget, 
                              QTreeWidgetItem, QFormLayout, QHeaderView, QCheckBox, QStackedLayout, QColorDialog,
-                             QSlider, QMenuBar)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
+                             QSlider, QMenuBar, QSplitter, QScrollArea)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QByteArray, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
 from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
 from PyQt6.QtSvg import QSvgRenderer  # TODO: remove — unused (moved to theme.py colored_svg_icon)
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -2994,12 +2994,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SharkEye")
-        self.setGeometry(100, 100, 1000, 800)
         self.setMinimumWidth(900)
 
         warn_on_libav_collision()
         self.initialize_settings()
         self.init_ui()
+        self._restore_window_geometry()
         self.init_attributes()
         self.setup_signal_handlers()
 
@@ -3173,7 +3173,17 @@ class MainWindow(QMainWindow):
         """Update progress_status and the progress status label when present."""
         self.progress_status = status if status else None
         if getattr(self, "progress_status_label", None) is not None:
-            self.progress_status_label.setText(status or "")
+            self.progress_status_label.setText(self._progress_status_text(status))
+
+    def _progress_status_text(self, status):
+        """Prefix the status with which video is running ("Video 2 of 5 · name"), so a
+        batch run says where it is (audit A5)."""
+        queue = getattr(self, "video_queue", None) or []
+        index = getattr(self, "current_video_index", 0)
+        if not status or not getattr(self, "is_processing", False) or not 0 <= index < len(queue):
+            return status or ""
+        name = os.path.basename(queue[index])
+        return f"Video {index + 1} of {len(queue)} · {name} — {status}"
 
     def init_ui(self):
         self.central_widget = QWidget()
@@ -3375,18 +3385,10 @@ class MainWindow(QMainWindow):
         logo_label.setScaledContents(False)
         logo_label.setFixedHeight(40)
     
-        logo_path = resource_path('assets/images/logo-white.png')
-        
-        pixmap = QPixmap(logo_path)
-        dpr = logo_label.devicePixelRatioF()
-
-        pixmap = pixmap.scaledToHeight(
-            int(40 * dpr),
-            Qt.TransformationMode.SmoothTransformation
-        )
-        pixmap.setDevicePixelRatio(dpr)
-
-        logo_label.setPixmap(pixmap)
+        self._logo_label = logo_label
+        self._logo_source = QPixmap(resource_path('assets/images/logo-white.png'))
+        self._logo_dpr = None
+        self._refresh_logo()
 
         # Right button (exposed as attribute for later connections)
         self.banner_right_button = self._make_banner_button(
@@ -3695,29 +3697,32 @@ class MainWindow(QMainWindow):
          # Frame display
         self.frame_display = QLabel()
         self.frame_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.frame_display.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # A QLabel's minimum size follows its pixmap, and the pixmap is rescaled to the
+        # label's size on every frame, so the dialog could grow but never shrink back.
+        # Ignored + a 1 px minimum lets the layout decide the size (audit A5).
+        self.frame_display.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.frame_display.setMinimumSize(1, 1)
         self.frame_display.hide()
 
         # Progress bar (initially hidden)
         self.progress_bar = QProgressBar()
         self.progress_bar.hide()
-        self.progress_bar.setAlignment(Qt.AlignmentFlag.AlignBottom)
 
         # Progress status bar
         self.progress_status_label = QLabel(self.progress_status or "")
-        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignBottom)
+        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.progress_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.progress_status_label.hide()
 
         # Timer label (initially hidden)
         self.timer_label = QLabel("00:00:00")
-        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         # self.timer_label.setAlignment()
         self.timer_label.hide()
 
         # Layout for progress information
         self.progress_info = QHBoxLayout()
-        self.progress_info.addWidget(self.progress_status_label)
+        self.progress_info.addWidget(self.progress_status_label, 1)
         self.progress_info.addWidget(self.timer_label)
         # self.progress_info.setSizePolicy(QSizePolicy.Policy.Expanding)
 
@@ -3725,14 +3730,17 @@ class MainWindow(QMainWindow):
         self.cancel_processsing_button = QPushButton("Cancel Processing")
         self.cancel_processsing_button.clicked.connect(self.toggle_processing)
         
-        layout.addWidget(self.frame_display)
+        layout.addWidget(self.frame_display, 1)
         layout.addWidget(self.progress_bar)
         layout.addLayout(self.progress_info)
         # layout.addWidget(self.timer_label)
         layout.addWidget(self.cancel_processsing_button)
 
         dlg.setLayout(layout)
-        dlg.resize(800, 600)
+        # Open at a size that fits the screen (was a fixed 800x600), centred on the window.
+        avail = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        dlg.resize(min(800, int(avail.width() * 0.8)), min(600, int(avail.height() * 0.8)))
+        dlg.move(self.geometry().center() - dlg.rect().center())
 
         def progress_dialog_close_event(event):
             if self.is_processing:
@@ -4575,10 +4583,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 logger.error(f"Error creating table row for track: {str(e)}")
 
-        self.detection_list.resizeColumnsToContents()
-        self.detection_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.detection_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.detection_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._size_review_columns(self.detection_list)
 
         self.highlight_current_detection()
 
@@ -5003,8 +5008,8 @@ class MainWindow(QMainWindow):
         # can replace the active mask view without opening a separate window.
         self.frame_stack = QStackedWidget()
         self.frame_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.frame_stack.setMinimumWidth(720)       
-        self.frame_stack.setMinimumHeight(405)
+        # 480x270 (16:9) instead of 720x405, so Review fits a 768 px-high laptop (audit A1).
+        self.frame_stack.setMinimumSize(480, 270)
 
         self.frame_player = FramePlayer(self.settings_obj)
         self.frame_player.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -5021,9 +5026,28 @@ class MainWindow(QMainWindow):
         self.frame_stack.addWidget(self.frame_editor)
         self.frame_stack.setCurrentWidget(self.frame_player)
 
-        layout.addWidget(self.frame_stack)
+        # Video + playback on top, track table + actions below, in a splitter the user
+        # can drag; its position is remembered (audit A2: the table was capped at 120 px).
+        review_top = QWidget()
+        review_top_layout = QVBoxLayout(review_top)
+        review_top_layout.setContentsMargins(0, 0, 0, 0)
+        review_top_layout.addWidget(self.frame_stack, 1)
+        self.setup_playback_controls(review_top_layout)
 
-        self.setup_playback_controls(layout)
+        review_bottom = QWidget()
+        review_bottom_layout = QVBoxLayout(review_bottom)
+        review_bottom_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.review_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.review_splitter.setChildrenCollapsible(False)
+        self.review_splitter.addWidget(review_top)
+        self.review_splitter.addWidget(review_bottom)
+        self.review_splitter.setStretchFactor(0, 3)
+        self.review_splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.review_splitter, 1)
+        saved_split = self.settings_obj.value(self.REVIEW_SPLITTER_KEY)
+        self._review_split_ready = (isinstance(saved_split, QByteArray) and not saved_split.isEmpty()
+                                    and self.review_splitter.restoreState(saved_split))
 
         self.box_icon = QSvgWidget(resource_path("assets/images/MdiSharkFinOutline.svg"), parent=self.frame_player)
         self.box_icon.setFixedSize(30, 30)
@@ -5077,10 +5101,9 @@ class MainWindow(QMainWindow):
 
         self.detection_list = QTableWidget()
         self.detection_list.setColumnCount(len(labels))
-        self.detection_list.setMaximumHeight(120)
         self.detection_list.hide()
         self.detection_list.itemSelectionChanged.connect(self.show_selected_detection)
-        layout.addWidget(self.detection_list)
+        review_bottom_layout.addWidget(self.detection_list, 1)
 
         # Review queue controls: order + how many tracks are still unreviewed.
         review_queue_row = QHBoxLayout()
@@ -5105,18 +5128,21 @@ class MainWindow(QMainWindow):
             "marks a track reviewed; only reviewed tracks are used for model training."
         )
         review_queue_row.addWidget(self.unreviewed_count_label)
-        layout.addLayout(review_queue_row)
+        review_bottom_layout.insertLayout(0, review_queue_row)
 
         # Historical items list (initially hidden)
         self.historical_items = QTableWidget()
         self.historical_items.setColumnCount(len(labels))
-        self.historical_items.setMaximumHeight(120)
         self.historical_items.hide()
         self.historical_items.itemSelectionChanged.connect(self.show_historical_gif)
         self.historical_items.itemSelectionChanged.connect(self.set_current_label_combo)
         self.historical_items.itemSelectionChanged.connect(lambda: setattr(self, 'current_detection_index', self.historical_items.currentRow()))
         self.historical_items.setHorizontalHeaderLabels(labels)
-        layout.addWidget(self.historical_items)
+        review_bottom_layout.addWidget(self.historical_items, 1)
+        # At least the header plus ~3 rows stay visible however the splitter is dragged.
+        for table in (self.detection_list, self.historical_items):
+            table.setMinimumHeight(table.horizontalHeader().sizeHint().height()
+                                   + 3 * table.verticalHeader().defaultSectionSize() + 4)
 
         # Export/Upload buttons
         button_layout = QHBoxLayout()
@@ -5131,13 +5157,29 @@ class MainWindow(QMainWindow):
         button_layout.addWidget(self.edit_tracks_button)
         button_layout.addWidget(self.save_changes_button)
         button_layout.addWidget(self.confirm_detections_button)
-        layout.addLayout(button_layout)
+        review_bottom_layout.addLayout(button_layout)
 
         # Finish Review Setup
         self.setup_review_dropdown()
         self.review_dropdown.currentIndexChanged.connect(self.render_historical_experiments)
         self.review_dropdown.currentIndexChanged.connect(self._update_review_dropdown_tooltip)
         self.setup_review_shortcuts()
+
+    REVIEW_LABEL_COLUMN_WIDTH = 160
+
+    def _size_review_columns(self, table):
+        """Video takes the spare width; the short columns hug their contents; Label is a
+        fixed width (audit A8: every column used to Stretch, so "Time" got 325 px while
+        long video names could not grow). Long names are elided in the middle."""
+        header = table.horizontalHeader()
+        table.resizeColumnsToContents()
+        for col in range(table.columnCount()):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(6, self.REVIEW_LABEL_COLUMN_WIDTH)
+        table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        table.verticalHeader().setVisible(False)
 
     def setup_review_shortcuts(self):
         """Keyboard shortcuts for the Review screen so a reviewer can work without the mouse.
@@ -5740,6 +5782,7 @@ class MainWindow(QMainWindow):
 
         other_list.hide()
         current_list.show()
+        QTimer.singleShot(0, self._initial_review_split)
 
         if current_list.rowCount() > 0:
             current_list.setCurrentCell(0, 0)
@@ -6126,12 +6169,7 @@ class MainWindow(QMainWindow):
 
             # configure headers and resizing once
             self.historical_items.setHorizontalHeaderLabels(labels)
-            self.historical_items.resizeColumnsToContents()
-            self.historical_items.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-            self.historical_items.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+            self._size_review_columns(self.historical_items)
 
             self.switch_detection_list(show_historical=True)
             # self.reviewing_history = True
@@ -6386,11 +6424,15 @@ class MainWindow(QMainWindow):
         if q_image is None or q_image.isNull():
             return
         pixmap = QPixmap.fromImage(q_image)
+        # Scale to the label's size in device pixels so the preview is sharp on
+        # Retina/HiDPI screens (was logical pixels, i.e. half resolution at 2x; audit A4).
+        dpr = self.frame_display.devicePixelRatioF()
         scaled_pixmap = pixmap.scaled(
-            self.frame_display.size(),
+            self.frame_display.size() * dpr,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        scaled_pixmap.setDevicePixelRatio(dpr)
         self.frame_display.setPixmap(scaled_pixmap)
         self.frame_display.show()
 
@@ -6431,6 +6473,7 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     logger.error(f"Error cleaning up output directory: {str(e)}")
             
+        self._save_window_state()
         # Ensure threads are properly closed
         if self.processing_thread:
             self.processing_thread.quit()
@@ -6715,6 +6758,69 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
+
+    # --- Window size/position (audit A1) and HiDPI logo (A4) ------------------
+    WINDOW_GEOMETRY_KEY = "window/geometry"
+    REVIEW_SPLITTER_KEY = "window/review_splitter"
+
+    def _restore_window_geometry(self):
+        """Reopen where the user left the window; on first launch size it from the
+        screen it opens on (was a fixed 1000x800 at 100,100, taller than a 768 px
+        laptop's usable height)."""
+        saved = self.settings_obj.value(self.WINDOW_GEOMETRY_KEY)
+        if isinstance(saved, QByteArray) and not saved.isEmpty() and self.restoreGeometry(saved):
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1000, 800)
+            return
+        avail = screen.availableGeometry()
+        width = min(max(int(avail.width() * 0.8), self.minimumWidth()), 1400, avail.width())
+        height = min(int(avail.height() * 0.85), 1000)
+        self.resize(width, height)
+        self.move(avail.center() - self.rect().center())
+
+    def _save_window_state(self):
+        try:
+            self.settings_obj.setValue(self.WINDOW_GEOMETRY_KEY, self.saveGeometry())
+            if getattr(self, "_review_split_ready", False):
+                self.settings_obj.setValue(self.REVIEW_SPLITTER_KEY, self.review_splitter.saveState())
+        except Exception as e:  # never block quitting over a preference
+            logger.warning(f"Could not save window state: {e}")
+
+    def _initial_review_split(self):
+        """First time Review is shown without a saved split: give the table 40 % of the
+        height. QSplitter scales the parts it has, and the table starts hidden (tiny),
+        so without this it would stay ~3 rows however tall the window is."""
+        if getattr(self, "_review_split_ready", False) or not self.review_widget.isVisible():
+            return
+        total = sum(self.review_splitter.sizes())
+        if total <= 0:
+            return
+        self.review_splitter.setSizes([int(total * 0.6), total - int(total * 0.6)])
+        self._review_split_ready = True
+
+    def _refresh_logo(self):
+        """Render the banner logo at the window's device pixel ratio; re-run when the
+        window moves to a screen with another ratio."""
+        label = getattr(self, "_logo_label", None)
+        if label is None or self._logo_source.isNull():
+            return
+        dpr = label.devicePixelRatioF()
+        if dpr == self._logo_dpr:
+            return
+        self._logo_dpr = dpr
+        pixmap = self._logo_source.scaledToHeight(int(40 * dpr), Qt.TransformationMode.SmoothTransformation)
+        pixmap.setDevicePixelRatio(dpr)
+        label.setPixmap(pixmap)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and not getattr(self, "_screen_hooked", False):
+            self._screen_hooked = True
+            handle.screenChanged.connect(lambda _screen: self._refresh_logo())
+        self._refresh_logo()
 
 # Experiment uploads go to a Cloud Function whose HTTP request is size-limited, so every
 # image is downscaled to <=1080p before zipping. 1080p JPGs are ~150-300 KB each. The
