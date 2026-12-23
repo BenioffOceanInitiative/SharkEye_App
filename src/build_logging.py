@@ -3,7 +3,7 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from google.cloud import storage
-from sharkeye_app import mass_prediction
+from sharkeye.pipeline.batch import mass_prediction  # Qt-free: no PyQt import
 from pathlib import Path
 from tqdm import tqdm
 import os

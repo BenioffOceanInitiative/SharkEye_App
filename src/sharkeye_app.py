@@ -36,8 +36,6 @@ import torch
 from ultralytics import YOLO
 from datetime import datetime, timezone
 import numpy as np
-import csv
-from tqdm import tqdm
 from utility import (
     resource_path,
     get_results_dir,
@@ -116,17 +114,8 @@ MODEL_PATH = weights_manager.detector_path()
 import review_status as rs
 
 
-# Frame sampling / detection parsing (shared with the headless processors).
-from frame_sampling import (iter_sampled_frames, parse_detections, downscale_for_preview,
-                            format_sampling_stats, format_sampling_timeline)
-try:
-    # Keyframe-scan sampling needs PyAV; keep it optional so the app still runs (on
-    # grab-through) if PyAV is unavailable. It is on by default; try_keyframe_sampler
-    # validates each file and returns None on any problem, falling back to grab-through.
-    from keyframe_sampling import try_keyframe_sampler
-except Exception:  # pragma: no cover - PyAV missing / import failure
-    def try_keyframe_sampler(*_args, **_kwargs):
-        return None
+# Preview downscaling (the detection loop itself is sharkeye.pipeline.inference).
+from frame_sampling import downscale_for_preview
 
 # Theming: colors, icon tints, and reusable style snippets live in theme.py so styling
 # decisions stay in one place and adapt to the OS light/dark palette.
@@ -192,6 +181,14 @@ def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight
         build_info=get_build_info())
 
 
+# The detection loop and the headless batch (refactor step 6): one Qt-free pipeline.
+from sharkeye.pipeline.inference import (run_video, draw_bounding_boxes as _draw_bounding_boxes,
+                                         extract_postproc_payload)
+from sharkeye.pipeline.postprocess import segment_tracks
+from sharkeye.pipeline import batch as _batch
+from sharkeye.pipeline.batch import get_video_length, find_videos, write_output_csv
+
+
 # Trailing entry in the home screen's drone dropdown that opens the Add New Drone dialog.
 ADD_DRONE_ITEM_TEXT = "➕ Add New Drone…"
 ADD_DRONE_SENTINEL = "__add_drone__"
@@ -204,38 +201,12 @@ ADD_DRONE_SENTINEL = "__add_drone__"
 # (`?user_os=<os>`) redirects to a signed URL for the latest build.
 
 
-def get_build_info():
-    """Return the bundled build identifier (os/commit/committed_at) written by SharkEye.spec.
-
-    Returns None for dev runs or unstamped builds where version.json is absent, so the
-    caller can skip the update check (there is nothing to compare against).
-    """
-    try:
-        with open(resource_path("version.json"), "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return None
-    if isinstance(data, dict) and data.get("commit") and data.get("os"):
-        return data
-    return None
-
+# get_build_info lives in sharkeye.build_info (Qt-free; the headless batch needs it too).
+from sharkeye.build_info import get_build_info
 
 # calculate_gsd / GSD / calculate_shark_length / calculate_bbox_area /
 # calculate_adjusted_shark_length now live in `tracking` (imported near the top of this
 # file) so the GUI, mass_prediction, and headless CLI share one length calibration.
-
-def get_video_length(video_path):
-    video = cv2.VideoCapture(video_path)
-
-    # Get total number of frames and frames per second
-    fps = video.get(cv2.CAP_PROP_FPS)
-    frame_count = float(video.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    # Calculate duration in seconds
-    duration = frame_count / fps
-    video.release()
-    return duration
-
 
 _libav_check_done = False
 
@@ -726,21 +697,23 @@ class PostProcessJob(QRunnable):
         tracker, tracks = ctx['tracker'], ctx['tracks']
         best_frames = ctx.pop('best_frames', {})
         t0 = time.perf_counter()
-        saved = 0
         n_tracks = len(tracks)
         fps = ctx.get('fps') or 0
         color_bgr = tuple(reversed(self.annotation_color)) if self.annotation_color else (31, 96, 255)
-        for i, (track_id, track) in enumerate(tracks.items(), start=1):
-            frame = best_frames.pop(track_id, None)
+        state = {}
+
+        def where(i, track):
             ts = track.get('best_timestamp', 0) or 0
             frame_txt = f" · frame {int(round(ts * fps / 1000.0))}" if fps else ""
-            where = f"shark {i} of {n_tracks} · {self._video_suffix()}{frame_txt}"
-            preview = {'prep': None, 'masked': None}
+            return f"shark {i} of {n_tracks} · {self._video_suffix()}{frame_txt}"
+
+        def on_track_start(i, track_id, track, frame):
+            preview = state['preview'] = {'prep': None, 'masked': None}
             if frame is not None and self.progress_signals is not None:
                 try:
                     bbox = track.get('best_pos') or track['positions'][0]
                     preview['prep'] = make_seg_preview(frame, bbox, color_bgr)
-                    self._emit('segment', f"Segmenting {where}",
+                    self._emit('segment', f"Segmenting {where(i, track)}",
                                _bgr_to_owned_qimage(render_seg_preview(preview['prep'])),
                                track_index=i, n_tracks=n_tracks, track_id=track_id)
                 except Exception as e:
@@ -749,25 +722,23 @@ class PostProcessJob(QRunnable):
             def on_mask(mask, preview=preview):
                 if preview['prep'] is not None:
                     preview['masked'] = render_seg_preview(preview['prep'], mask)
-            try:
-                if tracker.segment_track(track_id, track, self.output_dir, ctx['video_path'],
-                                         best_frame=frame, on_mask=on_mask):
-                    saved += 1
-            except Exception as e:
-                logger.error(f"[segmentation] track {track_id} failed, keeping bbox length: {e}")
-            frame = None  # free the full-res frame before the next track
+            return on_mask
+
+        def on_track_done(i, track_id, track):
+            preview = state.pop('preview')
             self._step += 1
             image = preview['masked']
             if image is None and preview['prep'] is not None:
                 image = render_seg_preview(preview['prep'])
             length = track.get('longest_length')
             length_txt = f": {length:.1f} ft" if isinstance(length, (int, float)) else ""
-            self._emit('measured', f"Measured {where}{length_txt}",
+            self._emit('measured', f"Measured {where(i, track)}{length_txt}",
                        _bgr_to_owned_qimage(image) if image is not None else None,
                        track_index=i, n_tracks=n_tracks, track_id=track_id)
-            preview = image = None
+
+        segment_tracks(tracker, tracks, best_frames, self.output_dir, ctx['video_path'],
+                       on_track_start=on_track_start, on_track_done=on_track_done)
         t_seg = time.perf_counter() - t0
-        logger.info(f"[segmentation] saved {saved} track image(s)")
         self._emit('csv', f"Writing results CSV · {self._video_suffix()}")
         t0 = time.perf_counter()
         try:
@@ -840,325 +811,51 @@ class VideoProcessingWorker(QObject):
                 pass
 
     def _run_inference(self, _log):
-        self.progress_status_changed.emit("Running Inference")
-        _log(f"start video={self.video_path}")
-        # Re-bind the model on this worker thread. It was loaded/warmed on ModelLoader's
-        # QThread; sharing a CUDA module across QThreads is a common frozen-Windows abort.
-        try:
-            device = select_torch_device()
-            self.model.to(device)
-            if device.type == "cuda":
-                torch.cuda.synchronize()
-            _log(f"model on {device}")
-        except Exception as e:
-            _log(f"model rebind failed: {e}")
+        """The detection loop is sharkeye.pipeline.inference.run_video; this adapter
+        turns its callbacks into this worker's (queued) signals."""
+        thread = QThread.currentThread()
 
-        cap = cv2.VideoCapture(self.video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        # Read fps up front: it's used in the log line below and, in keyframe mode, to
-        # derive per-frame timestamps. `or 30` guards the occasional container that
-        # reports 0 fps. (grab-through mode reads POS_MSEC directly and ignores this.)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30
-
-        custom_tracker = CustomTracker()
-        video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        _log(f"opened {video_width}x{video_height} frames={total_frames} fps={fps}")
-
-        custom_tracker.fov_radians = self.drone_settings[self.drone_type]["Resolution"][f"({video_width}, {video_height})"]
-        custom_tracker.drone_altitude = self.altitude
-
-        # Calibration provenance: every length number derives from these inputs, but they
-        # were never echoed, so a wrong altitude/FOV (or the module-level GSD the bbox
-        # estimator uses) was invisible in the log. Print once per video.
-        logger.info(f"[gsd] {Path(self.video_path).name}: drone={self.drone_type!r} "
-                    f"altitude={custom_tracker.drone_altitude}m fov={custom_tracker.fov_radians:.4f}rad "
-                    f"resolution={video_width}x{video_height} | module_GSD={GSD:.5f}m/px (bbox estimator)")
-
-        os.makedirs(os.path.join(self.output_dir, 'frames'), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, 'false_positives'), exist_ok=True)
-        os.makedirs(detection_results_dir(self.output_dir), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, "tracking_gifs"), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, "masks"), exist_ok=True)
-
-        frames_sampled = 0
-        total_detections = 0
-        infer_start = time.perf_counter()
-        # Split the loop wall-time into its real phases. On 4K/5.3K H.265 footage the
-        # dominant cost is *video decode* (the sampler grab()s through every skipped
-        # frame to advance), not YOLO inference — decode is ~30fps-bound while inference
-        # is ~40ms/frame. Timing them separately keeps the [timing] line honest instead
-        # of attributing the whole wall to "inference".
-        decode_time = 0.0   # time inside the sampler (grab/retrieve = H.265 decode)
-        model_time = 0.0     # time inside YOLO inference on sampled frames
-        # Split decode further by what the sampler was doing: scanning empty water
-        # (keyframe-only skip, cheap) vs. densely stepping through a shark region (every
-        # frame, expensive). The feedback value `had_detection` fed into send() is the
-        # signal — True means we're in/entering a dense window. Answers "how much time is
-        # spent skipping empty water vs. actually processing sharks."
-        decode_scan_time = 0.0
-        decode_dense_time = 0.0
-        scan_frames = 0
-        dense_frames = 0
-        # Per-frame samples (ms) for p50/p95 — a mean hides tail stalls (e.g. the decoder
-        # flush after a keyframe seek). Bounded: a few hundred floats per video.
-        scan_decode_ms = []
-        dense_decode_ms = []
-        yolo_ms = []
-
-        # Live preview is a courtesy view, not the output. Cap empty-frame updates at
-        # ~20 fps so we don't color-convert, copy across the thread boundary, and
-        # re-scale a pixmap on the UI thread faster than a human can see. Detection
-        # frames always emit so no detection flashes by unseen.
-        preview_interval = 1.0 / 20.0
-        last_preview = 0.0
-
-        # Sequential forward sampling. Default (unless SHARKEYE_KEYFRAME_SAMPLING=0):
-        # when the file decodes cleanly, use the keyframe-scan sampler; otherwise fall
-        # back to grab-through with an adaptive stride.
-        # The keyframe-scan sampler decodes only keyframes over empty water, goes dense around
-        # detections — ~5x faster on long-GOP HEVC (decode-bound) footage with equal
-        # recall. try_keyframe_sampler returns None on any problem, so we transparently
-        # fall back to grab-through and never regress. In keyframe mode cap stays open
-        # for metadata only; timestamps come from the frame index since the capture is
-        # no longer advanced by reads.
-        sampler = try_keyframe_sampler(self.video_path, logger)
-        use_keyframe = sampler is not None
-        if not use_keyframe:
-            sampler = iter_sampled_frames(cap)
-        had_detection = None
-        sampling_stats = {}
-        try:
-            while True:
-                _t_decode = time.perf_counter()
-                frame_num, frame = sampler.send(had_detection)
-                _dt = time.perf_counter() - _t_decode
-                decode_time += _dt
-                if had_detection:      # last frame had a shark -> this decode is a dense step
-                    decode_dense_time += _dt
-                    dense_frames += 1
-                    dense_decode_ms.append(_dt * 1000)
-                else:                  # scanning empty water (or the very first frame)
-                    decode_scan_time += _dt
-                    scan_frames += 1
-                    scan_decode_ms.append(_dt * 1000)
-
-                if QThread.currentThread().isInterruptionRequested():
-                    logger.warning("Processing interrupted")
-                    break
-
-                _t_model = time.perf_counter()
-                with GPU_LOCK:  # SAM for the previous video may be on the GPU
-                    results = self.model(frame, classes=[0], verbose=False)
-                _mt = time.perf_counter() - _t_model
-                model_time += _mt
-                yolo_ms.append(_mt * 1000)
-                frames_sampled += 1
-                if frames_sampled == 1:
-                    _log(f"first infer ok frame={frame_num} shape={getattr(frame, 'shape', None)}")
-
-                detections = parse_detections(results, self.detection_threshold)
-                had_detection = bool(detections)
-
-                if had_detection:
-                    timestamp = (frame_num / fps * 1000.0) if use_keyframe else cap.get(cv2.CAP_PROP_POS_MSEC)
-                    total_detections += len(detections)
-                    custom_tracker.update(detections, frame, timestamp)
-
-                now = time.perf_counter()
-                if had_detection or (now - last_preview) >= preview_interval:
-                    # Draw boxes + downscale only when we actually emit: the preview
-                    # widget is far smaller than a source frame, so shipping full 4K wastes CPU.
-                    preview = self.draw_bounding_boxes(frame, detections) if had_detection else frame
-                    preview = downscale_for_preview(preview)
-                    # Build an owned QImage on the worker thread. Queuing raw np.ndarray
-                    # via pyqtSignal has aborted frozen Windows builds in Qt6Core
-                    # (0xc0000409) before any frame appeared.
-                    rgb = np.ascontiguousarray(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB))
-                    h, w, _ = rgb.shape
-                    qimg = QImage(rgb.data, w, h, int(rgb.strides[0]), QImage.Format.Format_RGB888).copy()
-                    self.frame_processed.emit(qimg)
-                    if frames_sampled == 1:
-                        _log(f"first preview emitted {w}x{h}")
-                    last_preview = now
-
-                self.progress_update.emit(int((frame_num + 1) / total_frames * 100))
-        except StopIteration as stop:
-            sampling_stats = stop.value or {}
-
-        infer_time = time.perf_counter() - infer_start
-        cap.release()
-        _log(f"infer loop done sampled={frames_sampled} dets={total_detections} t={infer_time:.2f}s")
-
-        if not QThread.currentThread().isInterruptionRequested():
-            significant_tracks = custom_tracker.get_significant_tracks()
-            filtered_count = len(custom_tracker.tracks) - len(significant_tracks)
-            if filtered_count:
-                logger.info(f"Filtered out {filtered_count} track(s) below confidence/minimum-frame thresholds")
-
-            # SAM, the CSV, the training export and the clip encoding all run on the
-            # post-process pool, so the next video's inference starts now. Only the
-            # significant tracks' highest-confidence frames go along at full
-            # resolution; sub-threshold tracks are dropped from the tracker here.
-            self.progress_status_changed.emit("Finalizing")
-            seg_time = csv_time = 0.0
-            tracks_created = len(custom_tracker.tracks)
-            custom_tracker.drop_insignificant_frames()
-            custom_tracker.tracks = dict(significant_tracks)
-            best_frames = {tid: tr.pop('best_frame') for tid, tr in significant_tracks.items()
-                           if tr.get('best_frame') is not None}
-            payload = self._extract_postproc_payload(significant_tracks)
+        def on_tracks_ready(result):
+            payload = extract_postproc_payload(result.tracks)
             seg_ctx = {
-                'tracker': custom_tracker,
-                'tracks': significant_tracks,
-                'best_frames': best_frames,
+                'tracker': result.tracker,
+                'tracks': result.tracks,
+                'best_frames': result.best_frames,
                 'video_path': self.video_path,
                 'csv': self._csv_context(),
-                'fps': sampling_stats.get('fps') or 0,
+                'fps': result.sampling_stats.get('fps') or 0,
             }
-            best_frames = None
+            result.best_frames = None
             self.postproc_ready.emit(payload, self.output_dir, Path(self.video_path).name, seg_ctx)
 
-            # Per-phase timing breakdown (export + clip are timed in the background job).
-            # `infer_time` is the whole sampling-loop wall; break it into decode vs. YOLO
-            # so the real bottleneck is visible. `other` is preview/tracking/progress
-            # overhead (the remainder of the loop).
-            track_count = len(significant_tracks)
-            other_time = max(0.0, infer_time - decode_time - model_time)
-            decode_pct = (decode_time / infer_time * 100) if infer_time > 0 else 0.0
-            ms_per_infer = (model_time / frames_sampled * 1000) if frames_sampled else 0.0
-            scan_ms = (decode_scan_time / scan_frames * 1000) if scan_frames else 0.0
-            dense_ms = (decode_dense_time / dense_frames * 1000) if dense_frames else 0.0
-            logger.info(f"[timing] {Path(self.video_path).name}: "
-                  f"loop={infer_time:.1f}s [decode={decode_time:.1f}s ({decode_pct:.0f}%): "
-                  f"scan={decode_scan_time:.1f}s ({scan_frames}f {scan_ms:.0f}ms/f), "
-                  f"dense={decode_dense_time:.1f}s ({dense_frames}f {dense_ms:.0f}ms/f) | "
-                  f"yolo={model_time:.1f}s ({frames_sampled} frames, {ms_per_infer:.0f}ms/f), "
-                  f"other={other_time:.1f}s] {total_detections} dets | "
-                  f"tracks={track_count} (segmentation+csv+export+clip deferred to background)")
-
-            # Per-frame timing distribution. The [timing] line reports means; a p95 >> p50
-            # exposes tail stalls a mean hides — most usefully the decoder flush after each
-            # keyframe seek (correlate with the [stats] seeks/mode_switches count).
-            def _p(samples):
-                if not samples:
-                    return (0.0, 0.0)
-                return (float(np.percentile(samples, 50)), float(np.percentile(samples, 95)))
-            scan_p50, scan_p95 = _p(scan_decode_ms)
-            dense_p50, dense_p95 = _p(dense_decode_ms)
-            yolo_p50, yolo_p95 = _p(yolo_ms)
-            logger.info(f"[timing-dist] {Path(self.video_path).name} ms/frame p50/p95: "
-                  f"scan-decode={scan_p50:.0f}/{scan_p95:.0f} "
-                  f"dense-decode={dense_p50:.0f}/{dense_p95:.0f} "
-                  f"yolo={yolo_p50:.0f}/{yolo_p95:.0f}")
-
-            # Association census: how the tracker spent its detections and, critically, why
-            # new ids were opened (unassigned by the Hungarian step vs. rejected by the
-            # re-association gate). A run where new_ids spikes inside a single shark window
-            # is fragmentation; this line surfaces it without diffing on-disk labels. Also
-            # reports created/significant/filtered ALWAYS (the "Filtered out N" line above
-            # only fires when N>0), so "no sub-threshold tracks existed" is distinguishable
-            # from "the line didn't print".
-            a = custom_tracker.assoc_stats
-            logger.info(f"[assoc] {Path(self.video_path).name}: "
-                  f"frames_with_dets={a['frames_with_dets']} detections={a['detections']} "
-                  f"matched={a['matched']} | new_ids: first_frame={a['new_first_frame']} "
-                  f"unassigned={a['new_unassigned']} gate_rejected={a['new_from_gate']} | "
-                  f"tracks_created={tracks_created} significant={track_count} "
-                  f"filtered={filtered_count}")
-
-            # Per-track discovery line: one row per significant track so a run's actual
-            # findings (when, how confident, how long, how many detections) are legible
-            # from the log instead of only a bare count. The spatial signature (time span,
-            # box-center start->end, and x/y travel) is what tells two co-swimming sharks
-            # apart from one fragmented track: two tracks alive at once in disjoint x-bands
-            # are two animals; abutting spans that share a location are one animal split.
-            # Positions/timestamps are the retained tail (deque maxlen=100), so on a >100-
-            # sample track the span covers the last ~100 samples, not the whole life.
-            for tid, tr in significant_tracks.items():
-                confs = tr.get('confidences') or [0.0]
-                positions = list(tr.get('positions') or [])
-                timestamps = list(tr.get('timestamps') or [])
-                spatial = ""
-                if positions and timestamps:
-                    xs = [p[0] for p in positions]
-                    ys = [p[1] for p in positions]
-                    t0, t1 = timestamps[0], timestamps[-1]
-                    spatial = (
-                        f" | t={CustomTracker._format_timestamp(t0)}"
-                        f"-{CustomTracker._format_timestamp(t1)} ({(t1 - t0) / 1000:.1f}s) "
-                        f"center=({xs[0]:.0f},{ys[0]:.0f})->({xs[-1]:.0f},{ys[-1]:.0f}) "
-                        f"x_span={max(xs) - min(xs):.0f}px y_span={max(ys) - min(ys):.0f}px")
-                logger.info(f"[track {tid}] t={CustomTracker._format_timestamp(tr.get('best_timestamp', 0))} "
-                      f"peak_conf={max(confs):.2f} avg_conf={np.mean(confs):.2f} "
-                      f"dets={len(confs)} length={tr.get('longest_length', 0):.1f}ft{spatial}")
-
-            # Adaptive frame-sampling analytics: how much source-video time the
-            # acceleration skipped vs. the wall time spent on inference, then a timeline of
-            # when acceleration was engaged vs. when inference ran full-rate.
-            video_name = Path(self.video_path).name
-            logger.info(format_sampling_stats(video_name, infer_time, sampling_stats))
-            timeline = format_sampling_timeline(video_name, sampling_stats)
-            if timeline:
-                logger.info(timeline)
-
-            fps_eff = sampling_stats.get('fps') or 30
-            accel_skipped_frames = sampling_stats.get('accelerated_skipped_frames', 0)
-            skipped_frames = sampling_stats.get('baseline_skipped_frames', 0) + accel_skipped_frames
-            self.video_timing_ready.emit({
-                'video': Path(self.video_path).name,
-                'inference': infer_time,
-                'segmentation': seg_time,
-                'csv': csv_time,
-                'frames_sampled': frames_sampled,
-                'total_frames': total_frames,
-                'detections': total_detections,
-                'tracks': track_count,
-                'skipped_frames': skipped_frames,
-                'accelerated_skipped_seconds': accel_skipped_frames / fps_eff,
-            })
-            self.processing_finished(significant_tracks)
-        else:
-            _log("interrupted before save")
-            self.progress_status_changed.emit("")
+        result = run_video(
+            self.video_path, self.model, output_dir=self.output_dir,
+            drone_type=self.drone_type, altitude=self.altitude,
+            drone_settings=self.drone_settings, detection_threshold=self.detection_threshold,
+            on_status=self.progress_status_changed.emit,
+            on_progress=self.progress_update.emit,
+            on_preview=self._emit_preview,
+            should_stop=thread.isInterruptionRequested,
+            on_tracks_ready=on_tracks_ready, log=_log)
+        if result is None:
             self.processing_cancelled.emit(os.path.basename(self.video_path))
+            return
+        self.video_timing_ready.emit(result.timing)
+        self.processing_finished(result.tracks)
 
-    def _extract_postproc_payload(self, tracks):
-        """Move frame buffers out of `tracks` into a standalone payload for async
-        post-processing (training-frame export + GIF encoding).
-
-        `frames` is removed from each track (post-processing consumed/deleted it anyway);
-        positions/lengths/confidences are copied so the returned payload shares no
-        mutable state with the tracks handed to the UI thread.
-        """
-        payload = {}
-        for key, track in tracks.items():
-            frames = track.pop('frames', None)
-            if frames is None or len(frames) == 0:
-                continue
-            payload[key] = {
-                'frames': frames,
-                'positions': list(track.get('positions', [])),
-                'lengths': list(track.get('lengths', [])),
-                'confidences': list(track.get('confidences', [])),
-                'timestamps': list(track.get('timestamps', [])),
-                'longest_timestamp': track.get('longest_timestamp'),
-                'source_size': track.get('source_size'),
-            }
-        return payload
+    def _emit_preview(self, bgr):
+        # Build an owned QImage on the worker thread. Queuing raw np.ndarray via
+        # pyqtSignal has aborted frozen Windows builds in Qt6Core (0xc0000409).
+        rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        h, w, _ = rgb.shape
+        qimg = QImage(rgb.data, w, h, int(rgb.strides[0]), QImage.Format.Format_RGB888).copy()
+        self.frame_processed.emit(qimg)
 
     @staticmethod
-    def draw_bounding_boxes(frame, detections):
-        frame_with_boxes = frame.copy()
-        for x, y, w, h, confidence in detections:
-            cv2.rectangle(frame_with_boxes, 
-                          (int(x - w/2), int(y - h/2)), 
-                          (int(x + w/2), int(y + h/2)), 
-                          (0, 255, 0), 2)
-            label = f"Shark: {confidence:.2f}"
-            cv2.putText(frame_with_boxes, label, (int(x - w/2), int(y - h/2) - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 255, 0), 2)
-        return frame_with_boxes
+    def _extract_postproc_payload(tracks):
+        return extract_postproc_payload(tracks)
+
+    draw_bounding_boxes = staticmethod(_draw_bounding_boxes)
 
     def processing_finished(self, tracks):
         self.progress_status_changed.emit("")
@@ -5018,162 +4715,24 @@ def signal_handler(signum, frame):
     logger.info(f"Received signal {signum}")
     QApplication.quit()
 
-class HeadlessVideoProcessor(VideoProcessingWorker):
-    def __init__(self, video_path, model, output_dir, drone_type="Air 2S", altitude=40.0):
-        self.settings_obj = ensure_app_settings()
-        self.video_path = video_path
-        self.model = model
-        self.output_dir = output_dir
-        self.detection_threshold = self.settings_obj.confidence_threshold
-        self.drone_settings = get_drone_settings_dict(self.settings_obj)
-        self.drone_type = drone_type
-        self.altitude = float(altitude)
+class HeadlessVideoProcessor(_batch.HeadlessVideoProcessor):
+    """The headless batch's per-video processor (sharkeye.pipeline.batch), with this
+    module's old positional order (video_path, model, output_dir, drone_type, altitude)."""
 
-    progress_update = 0
-    processing_complete = {}
+    def __init__(self, video_path, model, output_dir, drone_type="Air 2S", altitude=40.0, **kwargs):
+        super().__init__(video_path, model, output_dir, drone_type=drone_type,
+                         altitude=altitude, **kwargs)
 
-    def run(self):
-        cap = cv2.VideoCapture(self.video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        custom_tracker = CustomTracker()
-        video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-        # Per-video FOV so length math matches the GUI (previously this path silently used
-        # the default FOV). Falls back to the default + a warning when the drone/resolution
-        # isn't in the map.
-        fov = resolve_fov_radians(self.drone_type, video_width, video_height, self.drone_settings)
-        if fov is not None:
-            custom_tracker.fov_radians = fov
-            custom_tracker.drone_altitude = self.altitude
-        else:
-            logger.warning(f"[gsd] {Path(self.video_path).name}: no FOV for drone={self.drone_type!r} "
-                           f"@ {video_width}x{video_height}; using default {custom_tracker.fov_radians:.4f}rad")
-
-        os.makedirs(os.path.join(self.output_dir, 'frames'), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, 'false_positives'), exist_ok=True)
-        os.makedirs(detection_results_dir(self.output_dir), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, "tracking_gifs"), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, "masks"), exist_ok=True)
-
-        # Sequential forward sampling. Keyframe-scan when enabled + decodable, else
-        # grab-through (see the main worker for the rationale). No preview is emitted
-        # here, so no color conversion is done.
-        sampler = try_keyframe_sampler(self.video_path, logger)
-        use_keyframe = sampler is not None
-        if use_keyframe:
-            fps = cap.get(cv2.CAP_PROP_FPS) or 30
-        else:
-            sampler = iter_sampled_frames(cap)
-        had_detection = None
-        try:
-            while True:
-                frame_num, frame = sampler.send(had_detection)
-
-                results = self.model(frame, classes=[0], verbose=False)
-                detections = parse_detections(results, self.detection_threshold)
-                had_detection = bool(detections)
-
-                if had_detection:
-                    timestamp = (frame_num / fps * 1000.0) if use_keyframe else cap.get(cv2.CAP_PROP_POS_MSEC)
-                    custom_tracker.update(detections, frame, timestamp)
-
-                self.progress_update = int((frame_num + 1) / total_frames * 100)
-        except StopIteration:
-            pass
-
-        cap.release()
-        significant_tracks = custom_tracker.get_significant_tracks()
-        # Shared implementation (Priority 2: segments the best-confidence frame; converts
-        # SAM pixels -> feet, which this path previously failed to do). FOV was resolved
-        # per-video above from --drone/--altitude.
-        custom_tracker.save_best_frames(self.output_dir, self.video_path)
-
-        all_track_info = []
-
-        for track_id, track in significant_tracks.items():
-            meets_thresholds = custom_tracker.is_significant_track(track)
-    
-            track_info = {
-                'video_name': self.video_path,
-                'Drone': self.drone_type,
-                'Altitude': self.altitude,
-                'Track Id': track_id,
-                'Length (ft)': track['longest_length'],   # canonical: SAM (manual overrides in review)
-                'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
-                'Highest Confidence': max(track['confidences']),
-                'Average Confidence': np.mean(track['confidences']),
-                'Lowest Confidence': min(track['confidences']),
-                'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
-                'Highest Confidence Length': track['longest_length'], # SAM mask measurement
-                'Number of Detections': len(track['confidences']),
-                'Meets Thresholds': meets_thresholds,
-                'Confidence of Longest Length': track['longest_conf'],
-                'manual_length_px': '',
-                'manual_length_ft': '',
-                'Segmentation Duration': track['segmentation_duration'],
-                **rs.new_track_fields(meets_thresholds, rs.model_version_string(MODEL_PATH),
-                                      rs.app_version_string(get_build_info())),
-            }
-
-            all_track_info.append(track_info)
-    
-        return all_track_info            
-
-def mass_prediction(video_paths, current_output_dir, drone_type="Air 2S", altitude=40.0):
+def mass_prediction(video_paths, current_output_dir, drone_type="Air 2S", altitude=40.0,
+                    flight_location=""):
+    """The headless batch (sharkeye.pipeline.batch.mass_prediction); downloads missing
+    weights first and points this module's MODEL_PATH at the detector it used."""
     global MODEL_PATH
-    missing = weights_manager.missing_weights()
-    if missing:
-        logger.info(f"Model weights missing ({', '.join(missing)}); downloading to "
-                    f"{weights_manager.download_dir()}")
-        bar = tqdm(total=0, unit="B", unit_scale=True, desc="Downloading model weights")
-
-        def _progress(done, total, _name):
-            bar.total = total or None
-            bar.n = done
-            bar.refresh()
-
-        weights_manager.download_weights(missing, progress=_progress)
-        bar.close()
+    rows = _batch.mass_prediction(video_paths, current_output_dir, drone_type=drone_type,
+                                  altitude=altitude, flight_location=flight_location)
     MODEL_PATH = weights_manager.detector_path()
-    device = select_torch_device()
-    logger.info(f"Using device: {device}")
-    model = YOLO(MODEL_PATH).to(device)
-
-    videos_tqdm = tqdm(video_paths)
-    all_track_results = []
-    processing_logs = {}
-    for path in videos_tqdm:
-        videos_tqdm.set_description(f"Processing {path}")
-        path_start = time.perf_counter()
-        processor = HeadlessVideoProcessor(path, model, current_output_dir,
-                                           drone_type=drone_type, altitude=altitude)
-        path_results = processor.run()
-        path_end = time.perf_counter()
-
-        total_processing_duration = path_end - path_start
-        total_tracks = len(path_results)
-        total_segmentation_duration = 0
-        video_length = get_video_length(path)
-
-        for track in path_results:
-            total_segmentation_duration += track['Segmentation Duration']
-
-        processing_logs[str(path.name)] = {
-            'video_length': video_length,
-            'total_tracks': total_tracks,
-            'total_processing_duration': total_processing_duration,
-            'total_segmentation_duration': total_segmentation_duration,    
-        }
-
-        all_track_results.extend(path_results)
-
-    log_path = current_output_dir / "processing_logs.json"
-    with open(log_path, "w") as f:
-        json.dump(processing_logs, f)
-    
-    return all_track_results
+    return rows
 
 def parse_args(): 
     parser = argparse.ArgumentParser(description="Run headless object tracking on videos.")
@@ -5182,6 +4741,7 @@ def parse_args():
     parser.add_argument('--output_dir', type=str, default='./headless_predictions', help='Directory to store output predictions and CSV')
     parser.add_argument('--drone', type=str, default='Air 2S', help='Drone model, for per-video FOV / length calibration')
     parser.add_argument('--altitude', type=float, default=40.0, help='Flight altitude in meters, for length calibration')
+    parser.add_argument('--location', type=str, default='', help='Flight location written to the CSV')
     parser.add_argument('--smoke-test', nargs='?', const='', default=None, metavar='REPORT',
                         help='CI check for the built app: load every model once without a window, '
                              'exit 0 on success and 1 on failure; progress goes to REPORT if given')
@@ -5279,8 +4839,7 @@ if __name__ == '__main__':
         output_dir = Path(args.output_dir)
         # Case-insensitive, de-duped, sorted list (not a generator) so real ".MP4" drone
         # files match and the `if not video_paths` guard actually works.
-        video_exts = {".mp4", ".mov"}
-        video_paths = sorted({p for p in input_dir.rglob("*") if p.suffix.lower() in video_exts})
+        video_paths = find_videos(input_dir)
         if not video_paths:
             logger.warning(f"No videos found under {input_dir}")
             exit(1)
@@ -5288,15 +4847,13 @@ if __name__ == '__main__':
         # Run prediction
         output_dir.mkdir(parents=True, exist_ok=True)
         results = mass_prediction(video_paths=video_paths, current_output_dir=output_dir,
-                                  drone_type=args.drone, altitude=args.altitude)
+                                  drone_type=args.drone, altitude=args.altitude,
+                                  flight_location=args.location)
 
-        # Save results to CSV
+        # Save results to CSV (the detection-CSV columns, every video's rows)
         if results:
             csv_path = output_dir / "output.csv"
-            with open(csv_path, mode="w", newline="", encoding="utf-8") as file:
-                writer = csv.DictWriter(file, fieldnames=results[0].keys())
-                writer.writeheader()
-                writer.writerows(results)
+            write_output_csv(results, csv_path)
             logger.info(f"Results saved to {csv_path}")
         else:
             logger.warning("No valid tracks were found.")

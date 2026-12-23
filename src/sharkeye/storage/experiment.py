@@ -189,59 +189,80 @@ def _remove_partial_video_outputs(out_dir, video_filename):
                 logger.warning(f"Could not remove partial output {path}: {e}")
 
 
+# The detection CSV's columns. 'Length (ft)' is the canonical length every downstream
+# consumer should read: it resolves the precedence manual > SAM at write time (SAM here;
+# the review editor overwrites it with the manual value when a human draws a line). The
+# other length columns are provenance/diagnostics: 'Highest Confidence Length' is the SAM
+# mask measurement; 'Longest Length' is the bbox estimate at the best-confidence frame (a
+# coarse cross-check), not the old outlier-prone max over every frame.
+DETECTION_CSV_FIELDS = ['video_name', 'Flight Location', 'Drone', 'Altitude', 'Track Id',
+                        'Length (ft)', 'Highest Conf Timestamp',
+                        'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
+                        'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
+                        'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length',
+                        'Label', 'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
+
+
+def detection_rows(tracks, tracker=None, *, video_path, flight_location, drone_type, altitude,
+                   model_path, build_info):
+    """One detection-CSV row (a dict over DETECTION_CSV_FIELDS) per track, in order.
+
+    ``model_path`` (detector weights) and ``build_info`` (``get_build_info()``) are
+    recorded as the rows' model_version / app_version provenance. Used by the GUI's
+    per-video CSV and the headless batch's output.csv, so both carry the same columns."""
+    # Provenance: which detector weights and which app build produced these rows.
+    model_version = rs.model_version_string(model_path)
+    app_version = rs.app_version_string(build_info)
+    rows = []
+    for track_id, track in tracks.items():
+        meets_thresholds = tracker.is_significant_track(track) if tracker else True
+        rows.append({
+            'video_name': video_path,
+            'Flight Location': flight_location,
+            'Drone': drone_type,        # persisted so the review editor auto-resolves FOV
+            'Altitude': altitude,
+            'Track Id': track_id,
+            'Length (ft)': track['longest_length'],   # canonical: SAM now, manual overrides in review
+            'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
+            'Longest Length Timestamp': CustomTracker._format_timestamp(track['longest_timestamp']),
+            'Highest Confidence': max(track['confidences']),
+            'Average Confidence': np.mean(track['confidences']),
+            'Lowest Confidence': min(track['confidences']),
+            'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
+            'Highest Confidence Length': track['longest_length'], # SAM mask measurement
+            'Number of Detections': len(track['confidences']),
+            'Meets Thresholds': meets_thresholds,
+            'Confidence of Longest Length': track['longest_conf'],
+            'manual_length_px': '',
+            'manual_length_ft': '',
+            # 'Label' + review columns: sub-threshold tracks are kept but labelled
+            # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
+            **rs.new_track_fields(meets_thresholds, model_version, app_version),
+        })
+    return rows
+
+
+def write_detection_rows(rows, csv_path):
+    """Write ``rows`` (from detection_rows) to ``csv_path`` with the detection header."""
+    with open(csv_path, 'w', newline='') as csvfile:
+        csv_writer = csv.DictWriter(csvfile, fieldnames=DETECTION_CSV_FIELDS)
+        csv_writer.writeheader()
+        csv_writer.writerows(rows)
+
+
 def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight_location,
                          drone_type, altitude, model_path, build_info):
-    """Write detection_results/<video>.csv, one row per track (schema 2).
+    """Write detection_results/<video>.csv, one row per track (schema 2); returns the rows.
 
     ``model_path`` (detector weights) and ``build_info`` (``get_build_info()``) are
     recorded as the rows' model_version / app_version provenance."""
     csv_path = os.path.join(output_dir, f'{Path(video_path).name}.csv')
-    with open(csv_path, 'w', newline='') as csvfile:
-        # 'Length (ft)' is the canonical length every downstream consumer should read:
-        # it resolves the precedence manual > SAM at write time (SAM here; the review
-        # editor overwrites it with the manual value when a human draws a line). The other
-        # length columns are provenance/diagnostics: 'Highest Confidence Length' is the SAM
-        # mask measurement; 'Longest Length' is now the bbox estimate at the best-confidence
-        # frame (a coarse cross-check), not the old outlier-prone max over every frame.
-        fieldnames = ['video_name', 'Flight Location', 'Drone', 'Altitude', 'Track Id', 'Length (ft)',
-                    'Highest Conf Timestamp',
-                    'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
-                    'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
-                    'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length', 'Label',
-                    'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
-        csv_writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        # Provenance: which detector weights and which app build produced these rows.
-        model_version = rs.model_version_string(model_path)
-        app_version = rs.app_version_string(build_info)
-        csv_writer.writeheader()
-
-        for track_id, track in tracks.items():
-            meets_thresholds = tracker.is_significant_track(track) if tracker else True
-
-            csv_writer.writerow({
-                'video_name': video_path,
-                'Flight Location': flight_location,
-                'Drone': drone_type,        # persisted so the review editor auto-resolves FOV
-                'Altitude': altitude,
-                'Track Id': track_id,
-                'Length (ft)': track['longest_length'],   # canonical: SAM now, manual overrides in review
-                'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
-                'Longest Length Timestamp': CustomTracker._format_timestamp(track['longest_timestamp']),
-                'Highest Confidence': max(track['confidences']),
-                'Average Confidence': np.mean(track['confidences']),
-                'Lowest Confidence': min(track['confidences']),
-                'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
-                'Highest Confidence Length': track['longest_length'], # SAM mask measurement
-                'Number of Detections': len(track['confidences']),
-                'Meets Thresholds': meets_thresholds,
-                'Confidence of Longest Length': track['longest_conf'],
-                'manual_length_px': '',
-                'manual_length_ft': '',
-                # 'Label' + review columns: sub-threshold tracks are kept but labelled
-                # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
-                **rs.new_track_fields(meets_thresholds, model_version, app_version),
-            })
-        logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
+    rows = detection_rows(tracks, tracker, video_path=video_path,
+                          flight_location=flight_location, drone_type=drone_type,
+                          altitude=altitude, model_path=model_path, build_info=build_info)
+    write_detection_rows(rows, csv_path)
+    logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
+    return rows
 
 
 # --- ExperimentStore -------------------------------------------------------------
