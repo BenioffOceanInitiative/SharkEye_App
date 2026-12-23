@@ -19,6 +19,8 @@ Install Model Weights
 python model_weights/download_models_from_gcs.py
 ```
 
+Optional: if the weights are missing, the app downloads the detector and SAM model (~420 MB) by itself on first launch and shows the progress. From source they go to `model_weights/`; the installed app keeps them in `~/Library/Application Support/SharkEye/model_weights` (macOS) or `%LOCALAPPDATA%\SharkEye\model_weights` (Windows).
+
 Start App
 ```
 python src/sharkeye_app.py

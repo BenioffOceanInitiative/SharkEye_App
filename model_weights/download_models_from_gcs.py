@@ -29,32 +29,24 @@ def download_models_from_gcs():
         print(f"Direct GCS access failed: {e}")
         print("Falling back to API...")
        
-    # Call API to get signed URLs
+    # Signed-URL API: the same code path the app uses to fetch missing weights on
+    # first run (src/weights_manager.py): .part file, size + MD5 check, then rename.
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+    import weights_manager
+
     try:
-        # Call API to get signed URLs
-        api_url = "https://us-central1-sharkeye-329715.cloudfunctions.net/sign-up?request=models"
-        response = requests.get(api_url, params={'request': 'models'})
-        response.raise_for_status()
-        signed_urls = response.json()
-        
-        if not signed_urls:
-            raise Exception("No models found in API response")
-        
-        # Download from signed URLs
-        models = tqdm(signed_urls.items(), desc="Downloading models")
-        for blob_name, signed_url in models:
-            models.set_description(f"Downloading {blob_name}")
-            file_path = f"{target_folder}/{blob_name}"
-            Path(file_path).parent.mkdir(parents=True, exist_ok=True)
-            
-            # Download from signed URL
-            file_response = requests.get(signed_url, stream=True)
-            file_response.raise_for_status()
-            
-            with open(file_path, 'wb') as f:
-                for chunk in file_response.iter_content(chunk_size=8192):
-                    f.write(chunk)
-        
+        urls = weights_manager.fetch_signed_urls()
+        bar = tqdm(total=0, unit="B", unit_scale=True, desc="Downloading models")
+
+        def progress(done, total, name):
+            bar.set_description(f"Downloading {name}")
+            bar.total = total or None
+            bar.n = done
+            bar.refresh()
+
+        weights_manager.download_weights(list(urls), dest_dir=target_folder,
+                                         progress=progress, make_fp16=False)
+        bar.close()
         print("Successfully downloaded models using API signed URLs")
     except Exception as e:
         raise Exception(f"Failed to download models from API: {e}")

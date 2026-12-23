@@ -28,10 +28,17 @@ FOV_RADIANS = 1.274090354  # From estimate of 73 degrees
 # The app ships an fp16 copy of the SAM weights (half the size; see
 # model_weights/make_fp16_sam.py). load_state_dict casts them back into the fp32
 # model, so inference is unchanged. Fall back to the fp32 file where only that one
-# exists (a dev checkout that has not re-run the download script).
-_SAM_FP16 = Path("model_weights/sam_vit_b_01ec64_fp16.pth")
-_SAM_FP32 = Path("model_weights/sam_vit_b_01ec64.pth")
-DEFAULT_SAM_CHECKPOINT = _SAM_FP16 if os.path.exists(resource_path(_SAM_FP16)) else _SAM_FP32
+# exists (a dev checkout that has not re-run the download script). Resolved on every
+# call (weights_manager), because the app may download them after this module loads,
+# into the per-user folder rather than the bundle.
+import weights_manager
+
+
+def default_sam_checkpoint() -> Path:
+    return Path(weights_manager.sam_checkpoint_path())
+
+
+DEFAULT_SAM_CHECKPOINT = None  # kept for callers that pass it explicitly: means "default"
 
 _MODEL_TYPES = {
     "sam_vit_h_4b8939.pth": "vit_h",
@@ -86,7 +93,8 @@ class SamPredictorCache:
     _lock = threading.Lock()
 
     @classmethod
-    def get_predictor(cls, checkpoint_path: Path = DEFAULT_SAM_CHECKPOINT) -> SamPredictor:
+    def get_predictor(cls, checkpoint_path: Path = None) -> SamPredictor:
+        checkpoint_path = Path(checkpoint_path) if checkpoint_path else default_sam_checkpoint()
         sam_checkpoint = resource_path(checkpoint_path)
         if cls._predictor is not None and cls._checkpoint_key == sam_checkpoint:
             return cls._predictor
@@ -110,7 +118,7 @@ class SamPredictorCache:
             _empty_torch_cache()
 
 
-def get_sam_predictor(checkpoint_path: Path = DEFAULT_SAM_CHECKPOINT) -> SamPredictor:
+def get_sam_predictor(checkpoint_path: Path = None) -> SamPredictor:
     """Return a cached SamPredictor, loading weights on first use."""
     return SamPredictorCache.get_predictor(checkpoint_path)
 
@@ -120,7 +128,7 @@ def release_sam_model() -> None:
     SamPredictorCache.release()
 
 
-def load_sam_model(checkpoint_path: Path = DEFAULT_SAM_CHECKPOINT) -> SamPredictor:
+def load_sam_model(checkpoint_path: Path = None) -> SamPredictor:
     """Backward-compatible alias for get_sam_predictor."""
     return get_sam_predictor(checkpoint_path)
 
@@ -159,7 +167,7 @@ def crop_image(image, area):
 def run_prediction(
     image,
     bbox,
-    checkpoint_path: Path = DEFAULT_SAM_CHECKPOINT,
+    checkpoint_path: Path = None,
     draw_mask=False,
     cropped=False,
     show_time=False,
@@ -249,8 +257,6 @@ def sam_crop_window(box, frame_w, frame_h):
 def segment_box(image, box, checkpoint_path=None, crop=None):
     """Segment the object in ``box`` (x1, y1, x2, y2) of the RGB ``image``; return a
     full-frame boolean mask (H, W). Crops around the box first (see SAM_CROP_*)."""
-    if checkpoint_path is None:
-        checkpoint_path = DEFAULT_SAM_CHECKPOINT
     if crop is None:
         crop = sam_crop_requested()
     h, w = image.shape[:2]

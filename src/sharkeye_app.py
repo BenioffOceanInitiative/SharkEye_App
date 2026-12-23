@@ -111,7 +111,9 @@ from tracking import (
 )
 
 # Use a constant for the model path
-MODEL_PATH = resource_path('model_weights/runs-detect-train-weights-best.pt')
+# Bundled/dev copy if present, else the per-user download location (weights_manager).
+import weights_manager
+MODEL_PATH = weights_manager.detector_path()
 
 # Per-track review status + model/app provenance (detection_results CSV schema 2).
 import review_status as rs
@@ -2650,37 +2652,97 @@ def format_experiment_date(date_str, to_human=True):
 
 
 class ModelLoader(QObject):
-    """Loads + warms up YOLO and SAM on a background thread so app launch is not
-    blocked by the ~375MB SAM checkpoint load and one-time kernel compilation.
+    """Downloads missing weights, then loads + warms up YOLO and SAM, on a background
+    thread so app launch is not blocked by the download, the ~375MB SAM checkpoint
+    load and one-time kernel compilation.
 
-    Emits `finished` with the ready YOLO model (or None on failure). SAM is left
-    warmed and cached inside SamPredictorCache for the first segmentation call.
+    Emits `finished` with the ready YOLO model, or `failed` (title, message, folder)
+    when the weights cannot be downloaded or a model cannot be loaded; exactly one of
+    the two is emitted. `progress` reports the download (bytes done, bytes total).
+    SAM is left warmed and cached inside SamPredictorCache for the first segmentation.
     """
-    finished = pyqtSignal(object)  # emits the loaded YOLO model, or None on failure
+    finished = pyqtSignal(object)        # the loaded YOLO model
+    failed = pyqtSignal(str, str, str)   # title, message, weights folder
+    progress = pyqtSignal(object, object)  # done bytes, total bytes (0 = unknown)
+    status = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.cancel = threading.Event()
+
+    def _download_missing(self):
+        missing = weights_manager.missing_weights()
+        if not missing:
+            return
+        folder = weights_manager.download_dir()
+        logger.info(f"Model weights missing ({', '.join(missing)}); downloading to {folder}")
+        self.status.emit("Downloading model weights…")
+        last = [0.0]
+
+        def on_progress(done, total, _name):
+            now = time.monotonic()
+            if now - last[0] >= 0.2 or (total and done >= total):
+                last[0] = now
+                self.progress.emit(done, total)
+
+        weights_manager.download_weights(missing, dest_dir=folder, progress=on_progress,
+                                         cancel=self.cancel)
+        self.status.emit("Loading model…")
+        logger.info("Model weights downloaded")
 
     def run(self):
-        model = None
+        global MODEL_PATH
+        try:
+            self._download_missing()
+        except weights_manager.WeightsDownloadError as e:
+            logger.error(f"Model weights download failed ({e.reason}): {e}")
+            self.failed.emit("Model Download Failed",
+                             f"SharkEye could not download its model weights.\n\n{e}",
+                             e.folder or weights_manager.download_dir())
+            return
+        except Exception as e:
+            logger.exception("Model weights download failed")
+            self.failed.emit("Model Download Failed",
+                             f"SharkEye could not download its model weights.\n\n{e}",
+                             weights_manager.download_dir())
+            return
+
+        MODEL_PATH = weights_manager.detector_path()
         try:
             device = select_torch_device()
             logger.info(f"Using device: {device}")
             model = YOLO(MODEL_PATH).to(device)
-            # Warm up the model with one dummy inference so the first real video doesn't
-            # pay the one-time kernel-compilation cost mid-run (which showed up as a
-            # multi-second blank preview on the very first video).
-            try:
-                warmup_frame = np.zeros((ORIGINAL_HEIGHT, ORIGINAL_WIDTH, 3), dtype=np.uint8)
-                model(warmup_frame, classes=[0], verbose=False)
-                logger.info("Model warmup complete")
-            except Exception as e:
-                logger.warning(f"Model warmup skipped: {e}")
         except Exception as e:
-            logger.error(f"Model load failed: {e}")
+            logger.exception("Model load failed")
+            self.failed.emit("Model Load Failed",
+                             f"The detection model could not be loaded:\n{MODEL_PATH}\n\n{e}",
+                             os.path.dirname(MODEL_PATH))
+            return
+        # Warm up the model with one dummy inference so the first real video doesn't
+        # pay the one-time kernel-compilation cost mid-run (which showed up as a
+        # multi-second blank preview on the very first video).
+        try:
+            warmup_frame = np.zeros((ORIGINAL_HEIGHT, ORIGINAL_WIDTH, 3), dtype=np.uint8)
+            model(warmup_frame, classes=[0], verbose=False)
+            logger.info("Model warmup complete")
+        except Exception as e:
+            logger.warning(f"Model warmup skipped: {e}")
 
         # Preload + warm up SAM here too. Loading the ~375MB checkpoint (and compiling the
         # first image-encoder kernels) otherwise happened inside the first video's
         # segmentation phase (visible as a ~2s longer first-video "Running Segmentation").
+        # A SAM file that cannot be loaded at all would fail every length measurement
+        # later, so that is reported like a detector failure.
         try:
             predictor = get_sam_predictor()
+        except Exception as e:
+            logger.exception("SAM load failed")
+            sam = weights_manager.sam_checkpoint_path()
+            self.failed.emit("Model Load Failed",
+                             f"The segmentation model could not be loaded:\n{sam}\n\n{e}",
+                             os.path.dirname(sam))
+            return
+        try:
             predictor.set_image(np.zeros((640, 640, 3), dtype=np.uint8))
             predictor.reset_image()  # free the warmup embedding; keep the loaded weights
             logger.info("SAM warmup complete")
@@ -2711,6 +2773,8 @@ class MainWindow(QMainWindow):
         # `self.model_ready` in the rare case they click Process first.
         self.model = None
         self.model_ready = False
+        self._model_loading = False
+        self._model_loader = None
         self._pending_start = False
         QTimer.singleShot(0, self._start_model_loading)
 
@@ -2938,35 +3002,98 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _start_model_loading(self):
-        """Kick off model load + warmup on a background QThread (see ModelLoader)."""
+        """Kick off weight download (if needed) + model load + warmup on a background
+        QThread (see ModelLoader). No-op while a load is already running."""
+        if self._model_loading or self.model_ready:
+            return
+        # A Retry clicked in the failure dialog arrives before the previous loader
+        # thread has processed its queued quit(). Let it end before the reference to it
+        # is replaced; a QThread collected while running aborts the process.
+        old = getattr(self, "_model_thread", None)
+        if old is not None:
+            try:
+                old.quit()
+                old.wait()
+            except RuntimeError:
+                pass  # already deleted via deleteLater
+        self._model_loading = True
         self._model_thread = QThread()
         self._model_loader = ModelLoader()
         self._model_loader.moveToThread(self._model_thread)
         self._model_thread.started.connect(self._model_loader.run)
+        self._model_loader.status.connect(self._on_model_status)
+        self._model_loader.progress.connect(self._on_model_download_progress)
         self._model_loader.finished.connect(self._on_models_ready)
-        self._model_loader.finished.connect(self._model_thread.quit)
-        self._model_loader.finished.connect(self._model_loader.deleteLater)
+        self._model_loader.failed.connect(self._on_model_load_failed)
+        for sig in (self._model_loader.finished, self._model_loader.failed):
+            sig.connect(self._model_thread.quit)
+            sig.connect(self._model_loader.deleteLater)
         self._model_thread.finished.connect(self._model_thread.deleteLater)
         self._model_thread.start()
 
+    def _set_model_status(self, text):
+        """Show load/download state in the status bar, and on the Process button when
+        the user is waiting on it."""
+        if text:
+            self.statusBar().showMessage(text)
+        else:
+            self.statusBar().clearMessage()
+        if self._pending_start and text:
+            self.process_button.setText(text)
+
+    def _on_model_status(self, text):
+        self._set_model_status(text)
+
+    def _on_model_download_progress(self, done, total):
+        mb = lambda n: f"{n / 1e6:,.0f}"
+        if total:
+            text = f"Downloading model weights… {mb(done)} MB of {mb(total)} MB"
+        else:
+            text = f"Downloading model weights… {mb(done)} MB"
+        self._set_model_status(text)
+
+    def _restore_process_button(self):
+        self.process_button.setEnabled(True)
+        self.process_button.setText("Process Videos")
+
     def _on_models_ready(self, model):
         """Runs on the main thread once background loading finishes."""
+        self._model_loading = False
+        self._model_loader = None
         self.model = model
-        self.model_ready = model is not None
-        if not self.model_ready:
-            QMessageBox.critical(
-                self,
-                "Model Load Failed",
-                "The detection model could not be loaded. Please restart the app.",
-            )
-            self._pending_start = False
-            return
+        self.model_ready = True
+        self._set_model_status("")
         logger.info("Models ready")
         # If the user already clicked Process while the model was loading, start now.
         if self._pending_start:
             self._pending_start = False
-            self.process_button.setText("Process Videos")
+            self._restore_process_button()
             self.start_processing()
+
+    def _on_model_load_failed(self, title, message, folder):
+        """Download or load failed: never leave the UI waiting. Offer Retry (which
+        resumes a pending Process click) and show where the weights belong."""
+        self._model_loading = False
+        self._model_loader = None
+        self.model_ready = False
+        self._set_model_status("Model weights not loaded")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle(title)
+        box.setText(message)
+        box.setInformativeText(
+            f"Model folder:\n{folder}\n\nCheck the internet connection and free disk "
+            "space, then click Retry. You can also copy the model files into that folder.")
+        retry = box.addButton("Retry", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.setDefaultButton(retry)
+        box.exec()
+        if box.clickedButton() is retry:
+            # Keep _pending_start: processing starts by itself once the retry succeeds.
+            self._start_model_loading()
+            return
+        self._pending_start = False
+        self._restore_process_button()
 
     def setup_signal_handlers(self):
         signal.signal(signal.SIGINT, signal_handler)
@@ -3280,10 +3407,14 @@ class MainWindow(QMainWindow):
             return
         if not self.is_processing:
             if not self.model_ready:
-                # Background model load hasn't finished; auto-start once it does.
+                # Background model load (or weight download) hasn't finished; auto-start
+                # once it does. Restart the loader if an earlier attempt failed.
                 self._pending_start = True
                 self.process_button.setEnabled(False)
-                self.process_button.setText("Loading model…")
+                self.process_button.setText(self.statusBar().currentMessage()
+                                            if self._model_loading and self.statusBar().currentMessage()
+                                            else "Loading model…")
+                self._start_model_loading()
                 return
             self.start_processing()
         else:
@@ -5978,6 +6109,15 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
 
+        if self._model_loading and self._model_loader is not None:
+            # Stop a weight download (its .part file is removed) and let the loader
+            # thread end before Qt tears it down.
+            self._model_loader.cancel.set()
+            try:
+                self._model_thread.quit()
+                self._model_thread.wait(3000)
+            except RuntimeError:
+                pass  # thread object already deleted
         release_sam_model()
         # Clean up generated files and folders
         if self.cleanup_trees:
@@ -7343,6 +7483,21 @@ class HeadlessVideoProcessor(VideoProcessingWorker):
         return all_track_info            
 
 def mass_prediction(video_paths, current_output_dir, drone_type="Air 2S", altitude=40.0):
+    global MODEL_PATH
+    missing = weights_manager.missing_weights()
+    if missing:
+        logger.info(f"Model weights missing ({', '.join(missing)}); downloading to "
+                    f"{weights_manager.download_dir()}")
+        bar = tqdm(total=0, unit="B", unit_scale=True, desc="Downloading model weights")
+
+        def _progress(done, total, _name):
+            bar.total = total or None
+            bar.n = done
+            bar.refresh()
+
+        weights_manager.download_weights(missing, progress=_progress)
+        bar.close()
+    MODEL_PATH = weights_manager.detector_path()
     device = select_torch_device()
     logger.info(f"Using device: {device}")
     model = YOLO(MODEL_PATH).to(device)

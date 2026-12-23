@@ -44,7 +44,8 @@ from segment_anything import sam_model_registry, SamPredictor
 
 
 # Use a constant for the model path
-MODEL_PATH = resource_path('model_weights/runs-detect-train-weights-best.pt')
+import weights_manager
+MODEL_PATH = weights_manager.detector_path()
 
 # Use a constant for file extensions
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png')
