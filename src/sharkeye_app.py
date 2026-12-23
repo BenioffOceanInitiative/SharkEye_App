@@ -3932,19 +3932,43 @@ class MainWindow(QMainWindow):
             logger.info(f"Label updated for track {key} to {new_label}")
     
     def mark_for_deletion(self):
+        # Resolve the row from the clicked trash button itself. Clicking a cell
+        # widget does not move the table selection, so currentRow() could name a
+        # different track than the one the user clicked.
+        button = self.sender()
+        row = -1
+        if isinstance(button, QPushButton):
+            for r in range(self.historical_items.rowCount()):
+                if self.historical_items.cellWidget(r, 7) is button:
+                    row = r
+                    break
+        if row < 0:
+            row = self.historical_items.currentRow()
+        if row < 0 or self.historical_items.item(row, 0) is None:
+            QMessageBox.warning(self, "Mark for Deletion", "No track selected.")
+            return
+
+        def _cell_text(col):
+            cell = self.historical_items.item(row, col)
+            return cell.text() if cell is not None else ""
+
+        video_txt = _cell_text(1) or "unknown video"
+        track_txt = _cell_text(2)
+        time_txt = _cell_text(3)
+        desc = f"track {track_txt} in {video_txt}" if track_txt else video_txt
+        if time_txt:
+            desc += f" at {time_txt}"
+
+        # Show which track will go, so a wrong click can be caught.
+        self.historical_items.selectRow(row)
         reply = QMessageBox.question(
             self,
             "Confirm Deletion",
-            f"Are you sure you want to delete this detection?",
+            f"Delete {desc}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
-        
-        if reply == QMessageBox.StandardButton.Yes:
-            row = self.historical_items.currentRow()
-            if row < 0:
-                QMessageBox.warning(self, "Mark for Deletion", "No track selected.")
-                return
 
+        if reply == QMessageBox.StandardButton.Yes:
             experiment, video_name, csv_name, track_id = self.historical_items.item(row, 0).data(Qt.ItemDataRole.UserRole)
             key = (experiment, video_name, csv_name, int(track_id))
             self.historical_label_changes[key] = "Delete"
@@ -3953,7 +3977,7 @@ class MainWindow(QMainWindow):
             self.historical_items.removeRow(row)
             self.historical_items.selectRow(max(0, row - 1))
             self.show_historical_gif()
-    
+
     def delete_track(self, experiment, csv_name, track_id):
         """
         Delete a track given (experiment, csv_name, track_id).
@@ -4078,7 +4102,13 @@ class MainWindow(QMainWindow):
             #         # self.detection_list.visualItemRect(self.detection_list.item(row, 0)), False
 
     def update_label(self, combo, row):
-        if row < 0:
+        # Rows shift after a track is deleted, so the index captured when the
+        # combo was built can be stale: resolve the row from the combo itself.
+        for r in range(self.historical_items.rowCount()):
+            if self.historical_items.cellWidget(r, 6) is combo:
+                row = r
+                break
+        if row < 0 or row >= self.historical_items.rowCount() or self.historical_items.item(row, 0) is None:
             return
         experiment, video_name, csv_name, track_id = self.historical_items.item(row, 0).data(Qt.ItemDataRole.UserRole)
         key = (experiment, video_name, csv_name, int(track_id))
