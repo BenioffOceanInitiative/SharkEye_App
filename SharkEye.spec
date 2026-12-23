@@ -82,7 +82,6 @@ datas += [t for t in collect_data_files("torch")
           if "/include/" not in t[1].replace("\\", "/")
           and "/test/" not in t[1].replace("\\", "/")]
 datas += collect_data_files("certifi")               # CA bundle for requests
-datas += copy_metadata("imageio")
 
 # your app assets + model weights
 datas += [

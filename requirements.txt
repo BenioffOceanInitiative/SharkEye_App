@@ -5,6 +5,7 @@ PyQt6
 pyinstaller
 appdirs
 segment_anything
+scipy
 dask
 tqdm
 pandas
