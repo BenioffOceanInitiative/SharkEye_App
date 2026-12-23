@@ -1,6 +1,7 @@
 name: Test Google Drive Upload
 
-on: [push]
+# Manual only: this used to run (and upload to Google Drive) on every push to every branch.
+on: workflow_dispatch
 
 jobs:
   build-windows:

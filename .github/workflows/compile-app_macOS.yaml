@@ -1,10 +1,18 @@
 name: Build macOS Executable (PyInstaller Spec, Intel)
 
+# Releases go out on version tags (git tag v1.2.3 && git push origin v1.2.3), not on
+# every push to main. A manual run builds and smoke-tests; it publishes only when
+# "publish" is ticked.
 on:
   push:
-    branches:
-      - main
+    tags:
+      - "v*"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Upload the build and update latest_version.json"
+        type: boolean
+        default: false
 
 jobs:
   build-macos-intel:
@@ -13,6 +21,9 @@ jobs:
     # image (e.g. macos-26-intel) is still offered before then.
     # See "Build maintenance" in CLAUDE.md.
     runs-on: macos-15-intel
+
+    env:
+      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish == true }}
 
     steps:
       - name: Checkout source
@@ -71,6 +82,17 @@ jobs:
           set -euxo pipefail
           rm -rf build dist __pycache__
           
+      - name: Swap OpenCV for the headless build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # ultralytics pulls the desktop opencv-python (HighGUI, plus Qt libs on macOS).
+          # The app never opens a cv2 window, so ship the same version, headless.
+          cv_ver=$(python -c "from importlib.metadata import version; print(version('opencv-python'))")
+          python -m pip uninstall -y opencv-python
+          python -m pip install "opencv-python-headless==$cv_ver"
+          python -c "import cv2; print('cv2', cv2.__version__)"
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
@@ -79,9 +101,6 @@ jobs:
       - name: Run download_models_from_gcs.py
         run: python model_weights/download_models_from_gcs.py
       
-      - name: Update latest_version.json
-        run: python src/manage_version.py --platform macos_intel
-
       - name: Build with PyInstaller spec
         shell: bash
         run: |
@@ -112,6 +131,20 @@ jobs:
           codesign --force --deep --sign - "dist/SharkEye.app"
           codesign --verify --deep --strict "dist/SharkEye.app" || true
 
+      - name: Smoke-test the frozen app
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Launches the built binary: imports everything, builds the window offscreen,
+          # runs YOLO and SAM once. Catches packaging mistakes PyInstaller does not
+          # (e.g. a missing torchvision native ops library). perl alarm = timeout,
+          # which macOS runners lack.
+          report="$RUNNER_TEMP/smoke.txt"
+          status=0
+          perl -e 'alarm shift; exec @ARGV' 900 "dist/SharkEye.app/Contents/MacOS/SharkEye" --smoke-test "$report" || status=$?
+          cat "$report" || true
+          exit "$status"
+
       - name: Create Intel DMG (drag-to-Applications)
         shell: bash
         run: |
@@ -124,8 +157,9 @@ jobs:
             --app-drop-link 450 180 \
             --icon "SharkEye.app" 150 180 \
             --window-size 600 360 \
+            --format ULMO \
             "$dmgName" "dist/SharkEye.app" \
-          || hdiutil create -volname "SharkEye" -srcfolder "dist/SharkEye.app" -ov -format UDZO "$dmgName"
+          || hdiutil create -volname "SharkEye" -srcfolder "dist/SharkEye.app" -ov -format ULMO "$dmgName"
           echo "ZIP_NAME=$dmgName" >> "$GITHUB_ENV"
           echo "Created $dmgName"
 
@@ -148,4 +182,10 @@ jobs:
       #     name: ${{ env.ZIP_NAME }}
 
       - name: Upload Intel build to Google Cloud Bucket
+        if: env.PUBLISH == 'true'
         run: python update_build_in_bucket.py --build_path "${{ env.ZIP_NAME }}"
+
+      # Only after the upload succeeded: the app's update check trusts this file.
+      - name: Update latest_version.json
+        if: env.PUBLISH == 'true'
+        run: python src/manage_version.py --platform macos_intel
