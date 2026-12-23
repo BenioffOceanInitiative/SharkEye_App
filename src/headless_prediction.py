@@ -13,7 +13,7 @@ from scipy.optimize import linear_sum_assignment
 import csv
 from tqdm import tqdm
 import re
-from utility import resource_path, get_results_dir
+from utility import resource_path, get_results_dir, select_torch_device
 from log_config import get_logger, install_crash_handlers
 
 logger = get_logger("sharkeye.headless")
@@ -167,7 +167,7 @@ class HeadlessVideoProcessor():
         return frame_with_boxes
     
 def mass_prediction(video_paths, current_output_dir, sam_model_path, drone_type="Air 2S", altitude=40.0):
-    device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
+    device = select_torch_device()  # Apple GPU startup check + SHARKEYE_DEVICE, as in the app
     logger.info(f"Using device: {device}")
     model = YOLO(MODEL_PATH).to(device)
     drone_settings = load_drone_settings()

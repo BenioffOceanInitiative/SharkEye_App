@@ -70,11 +70,36 @@ jobs:
         run: |
           set -euxo pipefail
           # ultralytics pulls the desktop opencv-python (HighGUI, plus Qt libs on macOS).
-          # The app never opens a cv2 window, so ship the same version, headless.
-          cv_ver=$(python -c "from importlib.metadata import version; print(version('opencv-python'))")
+          # The app never opens a cv2 window, so ship it headless. Held below 5.1:
+          # 5.1.0.95 ships only macosx_15_0 arm64 wheels, which would raise the app's
+          # minimum macOS from 14 to 15 (5.0.x / 4.14 are macosx_13_0).
           python -m pip uninstall -y opencv-python
-          python -m pip install "opencv-python-headless==$cv_ver"
+          python -m pip install "opencv-python-headless<5.1"
           python -c "import cv2; print('cv2', cv2.__version__)"
+
+      - name: Check the minimum macOS of bundled native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Must match LSMinimumSystemVersion in SharkEye.spec. pip picks the newest
+          # wheel tag the runner's macOS allows, so a new release can silently raise
+          # the floor (see "Build maintenance" in CLAUDE.md).
+          python - <<'PY'
+          import pathlib, re, subprocess, sys, sysconfig
+          FLOOR = (14, 0)
+          site = pathlib.Path(sysconfig.get_paths()["purelib"])
+          bad = []
+          for p in site.rglob("*"):
+              if p.suffix in (".so", ".dylib") and p.is_file():
+                  out = subprocess.run(["otool", "-l", str(p)], capture_output=True, text=True).stdout
+                  for m in re.finditer(r"minos (\d+)\.(\d+)", out):
+                      if (int(m[1]), int(m[2])) > FLOOR:
+                          bad.append(f"{p.relative_to(site)}: minos {m[1]}.{m[2]}")
+          if bad:
+              print("\n".join(sorted(set(bad))))
+              sys.exit(f"{len(bad)} native libraries need macOS newer than {FLOOR[0]}.{FLOOR[1]}")
+          print(f"all native libraries run on macOS {FLOOR[0]}.{FLOOR[1]}")
+          PY
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3

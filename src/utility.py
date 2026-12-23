@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import logging
 import threading
 
 # One GPU, two users: YOLO on the inference thread and SAM on the post-processing
@@ -10,22 +11,102 @@ import threading
 GPU_LOCK = threading.Lock()
 
 
-def select_torch_device():
-    """Prefer CUDA, then MPS, then CPU.
+_device_lock = threading.Lock()
+_device_choice = None
 
-    GitHub Actions macOS runners advertise MPS but typically cannot allocate
-    shared GPU memory, so skip MPS when CI=true.
+
+class _QSettingsValue:
+    """get/set of one QSettings key; in-memory when Qt is unavailable."""
+
+    def __init__(self, key):
+        self.key = key
+        self._mem = None
+        try:
+            from PyQt6.QtCore import QSettings
+            self._qs = QSettings("BOSL", "SharkEye_App")
+        except Exception:  # noqa: BLE001 - e.g. a CLI without PyQt6
+            self._qs = None
+
+    def get(self):
+        if self._qs is None:
+            return self._mem
+        value = self._qs.value(self.key, None)
+        return None if value is None else str(value)
+
+    def set(self, value):
+        if self._qs is None:
+            self._mem = value
+        else:
+            self._qs.setValue(self.key, value)
+            self._qs.sync()
+
+
+def _app_version_for_cache():
+    try:
+        with open(resource_path("version.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return str(data.get("commit") or data.get("version") or "unknown")[:12]
+    except (OSError, ValueError, AttributeError):
+        return "dev" if not getattr(sys, "frozen", False) else "unknown"
+
+
+def get_device_choice():
+    """Decide the torch device once per process (see device_select) and return the
+    DeviceChoice (device + reason). Thread-safe; the first caller may wait for the
+    Apple GPU startup check, so call it from a background thread first."""
+    global _device_choice
+    with _device_lock:
+        if _device_choice is not None:
+            return _device_choice
+        import torch
+        import device_select as ds
+
+        mps_ok = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+        setting = _QSettingsValue(ds.SETTING_DEVICE).get()
+
+        def probe():
+            key = ds.probe_cache_key(_app_version_for_cache(), torch.__version__)
+            return ds.cached_probe(_QSettingsValue(ds.SETTING_PROBE), key, ds.run_mps_probe)
+
+        unsupported = None
+        if mps_ok and sys.platform == "darwin":
+            import platform
+            unsupported = ds.mps_unsupported_reason(torch.__version__, platform.mac_ver()[0])
+        choice = ds.decide(os.environ, setting, torch.cuda.is_available(), mps_ok, probe,
+                           mps_unsupported=unsupported)
+        # PYTORCH_MPS_HIGH_WATERMARK_RATIO is deliberately left at PyTorch's default.
+        # This used to force 0.0, which removes the cap on MPS memory: instead of a
+        # catchable "MPS out of memory" error, macOS can run out of memory and kill
+        # or hang the app (PyTorch's docs warn 0.0 "may cause system failure"). The
+        # app peaks around 1.5 GB, far under the default cap. A user can still set
+        # the variable themselves.
+        logging.getLogger("sharkeye.device").info(
+            "Processing device: %s (%s)", choice.label, choice.reason)
+        _device_choice = choice
+        return choice
+
+
+def current_device_choice():
+    """The decision already made in this process, or None (never runs the check)."""
+    return _device_choice
+
+
+def reset_device_choice():
+    """Forget the per-process decision (the next get_device_choice decides again)."""
+    global _device_choice
+    with _device_lock:
+        _device_choice = None
+
+
+def select_torch_device():
+    """The torch.device to run models on: CUDA, Apple GPU (MPS) or CPU.
+
+    See device_select for the order of precedence (SHARKEYE_DEVICE, CUDA, CI=true,
+    the Settings choice, then the Apple GPU startup check).
     """
     import torch
 
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if os.environ.get("CI", "").lower() in ("1", "true", "yes"):
-        return torch.device("cpu")
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.0"
-        return torch.device("mps")
-    return torch.device("cpu")
+    return torch.device(get_device_choice().device)
 
 
 def get_base_dir():
