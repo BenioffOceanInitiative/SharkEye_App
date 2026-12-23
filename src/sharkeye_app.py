@@ -1974,15 +1974,101 @@ def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight
         logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
 
 
+# Segmentation progress preview. Only small (<= SEG_PREVIEW_MAX_DIM) owned QImages
+# cross the thread boundary; the full-res best frame never leaves the job.
+SEG_PREVIEW_MAX_DIM = 960
+SEG_MASK_BGR = (255, 144, 30)  # same blue as draw_mask's (30,144,255) RGB overlay
+
+
+def _bgr_to_owned_qimage(bgr):
+    rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    h, w = rgb.shape[:2]
+    return QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+
+
+SEG_INSET_FRACTION = 0.45  # zoom inset height as a fraction of the preview height
+
+
+def make_seg_preview(frame, bbox, color_bgr):
+    """Small copies of the SAM frame for the progress preview: the whole frame
+    downscaled, plus a zoomed crop around the prompt box (a shark is a few pixels
+    wide in a downscaled 4K frame). ``bbox`` is (center x, center y, w, h) in frame
+    pixels. Holds no reference to ``frame``."""
+    small = downscale_for_preview(frame, SEG_PREVIEW_MAX_DIM)
+    if small is frame:
+        small = frame.copy()
+    fh, fw = frame.shape[:2]
+    x, y, w, h = (float(v) for v in bbox)
+    side = max(64.0, 2.5 * max(w, h))
+    x0 = int(max(0, min(fw - side, x - side / 2)))
+    y0 = int(max(0, min(fh - side, y - side / 2)))
+    x1, y1 = int(min(fw, x0 + side)), int(min(fh, y0 + side))
+    inset = max(48, int(small.shape[0] * SEG_INSET_FRACTION))
+    crop = cv2.resize(frame[y0:y1, x0:x1], (inset, inset), interpolation=cv2.INTER_AREA)
+    return {'small': small, 'scale': small.shape[1] / fw, 'crop': crop,
+            'crop_rect': (x0, y0, x1, y1), 'bbox': (x, y, w, h),
+            'color': tuple(int(c) for c in color_bgr)}
+
+
+def _blend_mask(img, mask_small):
+    out = img.copy()
+    color = np.array(SEG_MASK_BGR, dtype=np.float32)
+    out[mask_small] = (out[mask_small].astype(np.float32) * 0.45 + color * 0.55).astype(np.uint8)
+    return out
+
+
+def render_seg_preview(prep, mask=None):
+    """Compose the preview (BGR): downscaled frame + box, zoom inset top-right, and
+    the SAM mask blended on both when ``mask`` (frame-sized) is given."""
+    small, crop = prep['small'], prep['crop']
+    x, y, w, h = prep['bbox']
+    x0, y0, x1, y1 = prep['crop_rect']
+    if mask is not None:
+        m = np.squeeze(mask).astype(np.uint8)
+        sh, sw = small.shape[:2]
+        small = _blend_mask(small, cv2.resize(m, (sw, sh), interpolation=cv2.INTER_NEAREST).astype(bool))
+        crop = _blend_mask(crop, cv2.resize(m[y0:y1, x0:x1], crop.shape[1::-1],
+                                            interpolation=cv2.INTER_NEAREST).astype(bool))
+    else:
+        small, crop = small.copy(), crop.copy()
+    s = prep['scale']
+    cv2.rectangle(small, (int((x - w / 2) * s), int((y - h / 2) * s)),
+                  (int((x + w / 2) * s), int((y + h / 2) * s)), prep['color'], 2)
+    cs = crop.shape[1] / max(1, x1 - x0)
+    cv2.rectangle(crop, (int((x - w / 2 - x0) * cs), int((y - h / 2 - y0) * cs)),
+                  (int((x + w / 2 - x0) * cs), int((y + h / 2 - y0) * cs)), prep['color'], 2)
+    ch, cw = crop.shape[:2]
+    pad = 8
+    if ch + 2 * pad < small.shape[0] and cw + 2 * pad < small.shape[1]:
+        top, left = pad, small.shape[1] - cw - pad
+        cv2.rectangle(small, (left - 2, top - 2), (left + cw + 1, top + ch + 1), (255, 255, 255), 2)
+        small[top:top + ch, left:left + cw] = crop
+    return small
+
+
+class PostProcessSignals(QObject):
+    """Lives on the GUI thread; PostProcessJob emits through it (queued delivery).
+    ``progress`` carries a dict: video, video_index, video_count, phase
+    ('segment' | 'measured' | 'csv' | 'export' | 'clips' | 'done'), step, total,
+    text and, for the per-track phases, a small owned QImage under 'image'."""
+    progress = pyqtSignal(object)
+
+
 class PostProcessJob(QRunnable):
-    """Runs the per-video CPU/IO post-processing (training-frame export + MP4 clip
+    """Runs the per-video post-processing (SAM + CSV, training-frame export, MP4 clip
     encoding) on a background thread pool so the next video's inference isn't blocked."""
 
     def __init__(self, payload, output_dir, video_name, annotation_color,
-                 box_thickness, text_thickness, text_scale, seg_ctx=None):
+                 box_thickness, text_thickness, text_scale, seg_ctx=None,
+                 progress_signals=None, video_index=1, video_count=1):
         super().__init__()
         self.payload = payload
         self.seg_ctx = seg_ctx
+        self.progress_signals = progress_signals
+        self.video_index = video_index
+        self.video_count = video_count
+        self._step = 0
+        self._total = 0
         self.output_dir = output_dir
         self.video_name = video_name
         self.annotation_color = annotation_color
@@ -1990,19 +2076,43 @@ class PostProcessJob(QRunnable):
         self.text_thickness = text_thickness
         self.text_scale = text_scale
 
+    def _emit(self, phase, text, image=None, **extra):
+        """Report progress to the GUI. Never raises: progress is a courtesy."""
+        if self.progress_signals is None:
+            return
+        try:
+            info = {'video': self.video_name, 'video_index': self.video_index,
+                    'video_count': self.video_count, 'phase': phase,
+                    'step': self._step, 'total': self._total, 'text': text,
+                    'image': image}
+            info.update(extra)
+            self.progress_signals.progress.emit(info)
+        except Exception as e:
+            logger.warning(f"[postproc] progress emit failed: {e}")
+
+    def _video_suffix(self):
+        return f"video {self.video_index} of {self.video_count}"
+
     def run(self):
         video_stem = Path(self.video_name).stem
         t_export = t_clip = -1.0
         t_seg = t_csv = 0.0
+        # Steps: one per track (SAM + measurement), the CSV, the export, the clips.
+        n_tracks = len(self.seg_ctx['tracks']) if self.seg_ctx is not None else 0
+        self._total = n_tracks + (1 if self.seg_ctx is not None else 0) + 2
+        self._step = 0
         if self.seg_ctx is not None:
             t_seg, t_csv = self._segment_and_write_csv()
         try:
+            self._emit('export', f"Exporting training frames · {self._video_suffix()}")
             t0 = time.perf_counter()
             export_training_frames_locally(self.payload, video_stem, annotation_format="yolo")
             t_export = time.perf_counter() - t0
         except Exception as e:
             logger.error(f"Async training-frame export failed: {e}")
+        self._step += 1
         try:
+            self._emit('clips', f"Encoding track clips · {self._video_suffix()}")
             t0 = time.perf_counter()
             encode_track_clips(self.payload, self.output_dir, self.video_name,
                                self.annotation_color, self.box_thickness,
@@ -2010,6 +2120,8 @@ class PostProcessJob(QRunnable):
             t_clip = time.perf_counter() - t0
         except Exception as e:
             logger.error(f"Async clip encoding failed: {e}")
+        self._step = self._total
+        self._emit('done', f"Finished {self._video_suffix()}")
         logger.info(f"[timing] {self.video_name}: (background) segmentation={t_seg:.2f}s "
                     f"csv={t_csv:.2f}s export={t_export:.2f}s clip={t_clip:.2f}s")
 
@@ -2027,23 +2139,55 @@ class PostProcessJob(QRunnable):
         best_frames = ctx.pop('best_frames', {})
         t0 = time.perf_counter()
         saved = 0
-        for track_id, track in tracks.items():
+        n_tracks = len(tracks)
+        fps = ctx.get('fps') or 0
+        color_bgr = tuple(reversed(self.annotation_color)) if self.annotation_color else (31, 96, 255)
+        for i, (track_id, track) in enumerate(tracks.items(), start=1):
             frame = best_frames.pop(track_id, None)
+            ts = track.get('best_timestamp', 0) or 0
+            frame_txt = f" · frame {int(round(ts * fps / 1000.0))}" if fps else ""
+            where = f"shark {i} of {n_tracks} · {self._video_suffix()}{frame_txt}"
+            preview = {'prep': None, 'masked': None}
+            if frame is not None and self.progress_signals is not None:
+                try:
+                    bbox = track.get('best_pos') or track['positions'][0]
+                    preview['prep'] = make_seg_preview(frame, bbox, color_bgr)
+                    self._emit('segment', f"Segmenting {where}",
+                               _bgr_to_owned_qimage(render_seg_preview(preview['prep'])),
+                               track_index=i, n_tracks=n_tracks, track_id=track_id)
+                except Exception as e:
+                    logger.warning(f"[segmentation] preview failed for track {track_id}: {e}")
+
+            def on_mask(mask, preview=preview):
+                if preview['prep'] is not None:
+                    preview['masked'] = render_seg_preview(preview['prep'], mask)
             try:
                 if tracker.segment_track(track_id, track, self.output_dir, ctx['video_path'],
-                                         best_frame=frame):
+                                         best_frame=frame, on_mask=on_mask):
                     saved += 1
             except Exception as e:
                 logger.error(f"[segmentation] track {track_id} failed, keeping bbox length: {e}")
             frame = None  # free the full-res frame before the next track
+            self._step += 1
+            image = preview['masked']
+            if image is None and preview['prep'] is not None:
+                image = render_seg_preview(preview['prep'])
+            length = track.get('longest_length')
+            length_txt = f": {length:.1f} ft" if isinstance(length, (int, float)) else ""
+            self._emit('measured', f"Measured {where}{length_txt}",
+                       _bgr_to_owned_qimage(image) if image is not None else None,
+                       track_index=i, n_tracks=n_tracks, track_id=track_id)
+            preview = image = None
         t_seg = time.perf_counter() - t0
         logger.info(f"[segmentation] saved {saved} track image(s)")
+        self._emit('csv', f"Writing results CSV · {self._video_suffix()}")
         t0 = time.perf_counter()
         try:
             write_detections_csv(tracks, os.path.join(self.output_dir, 'detection_results'),
                                  tracker, **ctx['csv'])
         except Exception as e:
             logger.error(f"Writing detection CSV failed: {e}")
+        self._step += 1
         return t_seg, time.perf_counter() - t0
 
 
@@ -2312,6 +2456,7 @@ class VideoProcessingWorker(QObject):
                 'best_frames': best_frames,
                 'video_path': self.video_path,
                 'csv': self._csv_context(),
+                'fps': sampling_stats.get('fps') or 0,
             }
             best_frames = None
             self.postproc_ready.emit(payload, self.output_dir, Path(self.video_path).name, seg_ctx)
@@ -2906,6 +3051,12 @@ class MainWindow(QMainWindow):
         # encoding); capped at 1 so it doesn't starve inference.
         self.postproc_pool = QThreadPool(self)
         self.postproc_pool.setMaxThreadCount(1)
+        # Segmentation / post-processing progress (see PostProcessJob._emit).
+        self._postproc_signals = PostProcessSignals(self)
+        self._postproc_signals.progress.connect(self.on_postproc_progress)
+        self._seg_latest = None          # newest progress dict not yet shown
+        self._seg_apply_pending = False  # a throttled apply is scheduled
+        self._seg_last_apply = 0.0
         self._awaiting_first_frame = False
         self.batch_timings = []  # per-video phase timings for the batch summary
         self.failed_videos = []  # [(video_filename, message)] for videos whose worker crashed
@@ -3524,6 +3675,7 @@ class MainWindow(QMainWindow):
         # Invalidate any review wait left over from a cancelled run.
         self._review_wait_seq = getattr(self, "_review_wait_seq", 0) + 1
         self.batch_timings = []
+        self._seg_latest = None
         self.failed_videos = []
         self._cancel_requested = False
         self.remove_all_button.setEnabled(False)
@@ -3687,9 +3839,53 @@ class MainWindow(QMainWindow):
         if not payload and seg_ctx is None:
             return
         annotation_color, box_thickness, text_thickness, text_scale = get_annotation_settings(self.settings_obj)
+        names = [os.path.basename(v) for v in (self.video_queue or [])]
+        video_index = names.index(video_name) + 1 if video_name in names else self.current_video_index + 1
         job = PostProcessJob(payload, output_dir, video_name, annotation_color,
-                             box_thickness, text_thickness, text_scale, seg_ctx=seg_ctx)
+                             box_thickness, text_thickness, text_scale, seg_ctx=seg_ctx,
+                             progress_signals=self._postproc_signals,
+                             video_index=video_index, video_count=max(len(names), video_index))
         self.postproc_pool.start(job)
+
+    SEG_PROGRESS_MIN_INTERVAL = 0.1  # s; at most ~10 preview updates a second
+
+    def on_postproc_progress(self, info):
+        """Queued from PostProcessJob. Keeps only the newest update; shows it when no
+        detection is running (the detection preview has priority), throttled."""
+        if not self.is_processing or self._cancel_requested:
+            return
+        is_done = info.get('phase') == 'done'
+        self._seg_latest = None if is_done else info
+        if is_done:
+            # Jobs run one at a time in queue order, so the last video's 'done' is the end.
+            last = info.get('video_index') == info.get('video_count')
+            if not last or self._worker_active:
+                return
+            # Last job finished: show a full bar while the review screen is built.
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100)
+            self.set_progress_status("Opening review…")
+            return
+        if self._worker_active or self._seg_apply_pending or self._seg_latest is None:
+            return
+        wait = self.SEG_PROGRESS_MIN_INTERVAL - (time.monotonic() - self._seg_last_apply)
+        self._seg_apply_pending = True
+        QTimer.singleShot(max(0, int(wait * 1000)), self._apply_seg_progress)
+
+    def _apply_seg_progress(self):
+        self._seg_apply_pending = False
+        info = self._seg_latest
+        if (info is None or not self.is_processing or self._cancel_requested
+                or self._worker_active):
+            return
+        self._seg_last_apply = time.monotonic()
+        image = info.get('image')
+        if image is not None and not image.isNull():
+            self.update_frame_display(image)
+        total = max(1, int(info.get('total') or 1))
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(min(total, int(info.get('step') or 0)))
+        self.set_progress_status(info.get('text') or "Finalizing")
 
     def update_video_list_emoji(self):
         for i in range(self.video_list.rowCount()):
@@ -3988,6 +4184,8 @@ class MainWindow(QMainWindow):
             # Polled, not waitForDone(): blocking here froze the GUI for the whole of
             # the last video's segmentation and export.
             self.set_progress_status("Finalizing")
+            if self._seg_latest is not None and not self._seg_apply_pending:
+                self._apply_seg_progress()
             self._review_wait_seq = getattr(self, "_review_wait_seq", 0) + 1
             self._show_review_when_postproc_idle(self._review_wait_seq)
 

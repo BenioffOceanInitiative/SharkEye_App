@@ -448,12 +448,15 @@ class CustomTracker:
             if not self.is_significant_track(track):
                 track.pop('best_frame', None)
 
-    def segment_track(self, track_id, track, output_dir, video_path, best_frame=None):
+    def segment_track(self, track_id, track, output_dir, video_path, best_frame=None,
+                      on_mask=None):
         """Run SAM on one significant track's highest-confidence frame, set its length,
         write frames/<video>_<id>.jpg and masks/<video>_<id>.jpg, then free the frame.
 
         ``best_frame`` overrides ``track['best_frame']`` (the GUI moves the frame into
-        its post-process payload). Returns True if an image was written.
+        its post-process payload). ``on_mask(mask)``, if given, is called with the SAM
+        mask (frame-sized bool array) right after segmentation, for a progress preview;
+        it must not keep the array. Returns True if an image was written.
         """
         video_name = os.path.splitext(os.path.basename(video_path))[0]
         # Priority 2: segment the HIGHEST-CONFIDENCE frame, not the longest one.
@@ -481,6 +484,11 @@ class CustomTracker:
         # an explicit checkpoint.
         mask = segment_box(rgb_frame, box, checkpoint_path=self.sam_model_path)
         track['segmentation_duration'] = time.perf_counter() - _seg_t0
+        if on_mask is not None:
+            try:
+                on_mask(mask)
+            except Exception as e:  # a preview must never break the pipeline
+                logger.warning(f"[segmentation] progress callback failed: {e}")
         pixel_length = find_pixel_length(mask, draw_line=False, viz_name=f'{video_name}-viz')
         segmentation_length = calculate_shark_length_from_pixel(pixel_length,
                                                                  original_width=seg_frame.shape[1], original_height=seg_frame.shape[0],
