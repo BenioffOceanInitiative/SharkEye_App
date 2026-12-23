@@ -2,7 +2,7 @@
 import json
 import os
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QDoubleValidator, QPainter, QPalette
 from PyQt6.QtWidgets import (QDialog, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                              QLineEdit, QListWidget, QMessageBox, QPushButton, QSizePolicy,
@@ -64,7 +64,12 @@ class DraggableListWidget(QListWidget):
 
 
 class HomePage(QWidget):
-    """The Home screen. Built by ``setup_home_page``; ``win`` is the MainWindow."""
+    """The Home screen. Built by ``setup_home_page``; ``win`` is the MainWindow.
+
+    Emits ``process_requested`` when Process Videos is clicked (the shell connects it
+    to the processing controller).
+    """
+    process_requested = pyqtSignal()
 
     def __init__(self, win):
         super().__init__()
@@ -210,7 +215,7 @@ class HomePage(QWidget):
         self.process_button.setStyleSheet(PRIMARY_BUTTON)
         self.process_button.setDefault(True)
         self.process_button.setMinimumHeight(36)
-        self.process_button.clicked.connect(self.win.toggle_processing)
+        self.process_button.clicked.connect(self.process_requested)
         self.process_button.setEnabled(False)  # Initially disabled
         layout.addWidget(self.process_button)
         
@@ -234,8 +239,8 @@ class HomePage(QWidget):
         # "Remove All Videos" is meaningless with an empty list, so hide it outright
         # rather than leaving a disabled button sitting there.
         self.remove_all_button.setVisible(has_any_items)
-        self.remove_all_button.setEnabled(has_any_items and not self.win.is_processing)
-        self.process_button.setEnabled(has_any_items and not self.win.is_processing)
+        self.remove_all_button.setEnabled(has_any_items and not self.win.processing.is_processing)
+        self.process_button.setEnabled(has_any_items and not self.win.processing.is_processing)
 
     def select_videos(self):
         file_dialog = QFileDialog()
@@ -298,7 +303,7 @@ class HomePage(QWidget):
 
     def update_video_order(self):
         # Update the internal order of videos after drag and drop
-        self.win.video_queue = self.queued_video_paths()
+        self.win.processing.video_queue = self.queued_video_paths()
 
     # --- API for the shell and the processing controller ---------------------------
 

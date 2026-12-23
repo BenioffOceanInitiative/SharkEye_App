@@ -2025,7 +2025,7 @@ class GuidedTour(QObject):
         self._process_hooked = True
         btn = self.window.process_button
         try:
-            btn.clicked.disconnect(self.window.toggle_processing)
+            btn.clicked.disconnect(self.window.home_page.process_requested)
         except TypeError:
             pass
         btn.clicked.connect(self._on_guided_process)
@@ -2147,7 +2147,7 @@ class GuidedTour(QObject):
             btn.clicked.disconnect(self._on_guided_process)
         except TypeError:
             pass
-        btn.clicked.connect(self.window.toggle_processing)
+        btn.clicked.connect(self.window.home_page.process_requested)
         self._process_hooked = False
 
     def _unhook_mask_toggle(self) -> None:
