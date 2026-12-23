@@ -507,6 +507,34 @@ class ReExportTest(unittest.TestCase):
                 with self.subTest(module=mod.__name__, name=name):
                     self.assertIs(getattr(app, name), getattr(mod, name))
 
+    def test_step4_5_names_are_reexported(self):
+        """ExperimentStore (step 4) and the UI classes split into sharkeye.ui (step 5)."""
+        app = _app()
+        import importlib
+        moved = {
+            "sharkeye.storage.experiment": ["ExperimentStore", "detection_results_dir"],
+            "sharkeye.ui.widgets": ["SwitchControl", "TrackingComboBox"],
+            "sharkeye.ui.frame_player": ["FramePlayer"],
+            "sharkeye.ui.upload": ["UploadJob", "start_background_upload", "_ACTIVE_UPLOAD_JOBS"],
+            "sharkeye.ui.settings.common": ["settings_action_row"],
+            "sharkeye.ui.settings.dialog": ["SettingsDialog"],
+            "sharkeye.ui.settings.drones": ["DroneSettingsPage", "EditDroneDialog",
+                                            "NewDroneDialog"],
+            "sharkeye.ui.settings.experiments": ["HistoricalExperimentsPage", "CloudUploadPage"],
+            "sharkeye.ui.settings.pages": ["ConfidencePage", "PlaybackSettingsPage",
+                                           "ProcessingDevicePage", "DetectionLabelsPage",
+                                           "AccessibilityPage", "render_annotation_preview"],
+        }
+        for mod_name, names in moved.items():
+            mod = importlib.import_module(mod_name)
+            for name in names:
+                with self.subTest(module=mod_name, name=name):
+                    self.assertIs(getattr(app, name), getattr(mod, name))
+        # The QComboBox shadow is gone: sharkeye_app.QComboBox is PyQt's own class again.
+        from PyQt6.QtWidgets import QComboBox
+        self.assertIs(app.QComboBox, QComboBox)
+        self.assertTrue(issubclass(app.TrackingComboBox, QComboBox))
+
     def test_write_detections_csv_wrapper_keeps_signature(self):
         import inspect
         app = _app()

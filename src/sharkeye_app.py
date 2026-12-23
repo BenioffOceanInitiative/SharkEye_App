@@ -19,33 +19,30 @@ if __name__ == "__main__":
         import mps_probe
         sys.exit(mps_probe.main())
 import argparse
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
-                             QPushButton, QFileDialog, QListWidget, QListWidgetItem, QLabel, QComboBox, 
-                             QProgressBar, QStackedWidget, QSizePolicy, QMessageBox, QDialog, QLayout, 
-                             QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit, QTreeWidget, 
-                             QTreeWidgetItem, QFormLayout, QHeaderView, QCheckBox, QStackedLayout, QColorDialog,
-                             QSlider, QMenuBar, QSplitter, QScrollArea)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSize, QRect, QPoint, QByteArray, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
-from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
-from PyQt6.QtSvg import QSvgRenderer  # TODO: remove — unused (moved to theme.py colored_svg_icon)
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+                             QPushButton, QFileDialog, QListWidget, QLabel, QComboBox,
+                             QProgressBar, QStackedWidget, QSizePolicy, QMessageBox, QDialog, QLayout,
+                             QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit,
+                             QFormLayout, QHeaderView, QCheckBox, QColorDialog,
+                             QSlider, QSplitter)
+from PyQt6.QtCore import (Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QByteArray, QRunnable,
+                          QThreadPool, qInstallMessageHandler, QUrl)
+from PyQt6.QtGui import (QImage, QPixmap, QColor, QIcon, QDoubleValidator, QPainter, QPalette,
+                         QDesktopServices, QShortcut, QKeySequence)
 from PyQt6.QtSvgWidgets import QSvgWidget
-    
+
 import cv2
 import torch
 from ultralytics import YOLO
 from datetime import datetime, timezone
 import numpy as np
-from collections import defaultdict, deque
-from scipy.optimize import linear_sum_assignment
 import csv
 from tqdm import tqdm
-import re
 from utility import (
     resource_path,
     get_results_dir,
     select_torch_device,
     get_device_choice,
-    current_device_choice,
     get_writable_docs_dir,
     resolve_help_guide_path,
     read_local_doc_version,
@@ -70,28 +67,17 @@ import signal
 import json
 import requests
 import zipfile
-from PyQt6.QtWidgets import QProgressDialog
-from PyQt6.QtCore import QThread, pyqtSignal
 import shutil
 import tempfile
 import threading
-import hashlib
-import random
 import io
 import time
-from PIL import Image
-import pandas as pd
-import math
 from pathlib import Path
 from segmentation.segmentation_model import (
-    run_prediction,
-    calculate_shark_length_from_pixel,
     find_pixel_length,
-    draw_mask,
     release_sam_model,
     get_sam_predictor,
 )
-import ast
 
 # Windowed (console=False) PyInstaller builds set stdout/stderr to None on Windows.
 # tqdm.write/print then raise AttributeError ('NoneType' has no attribute 'write').
@@ -150,7 +136,6 @@ from theme import (
     banner_surface_style,
     colored_svg_icon,
     colored_svg_icon_fit,
-    is_dark_mode,
     theme_icon_color,
     warning_text_color,
     BANNER_BUTTON,
@@ -2363,32 +2348,6 @@ class MainWindow(QMainWindow):
         self.frame_display.clear()
         self.frame_display.show()
 
-    def on_video_complete(self, tracks, video_filename):
-        self.tracks[video_filename] = tracks
-        self.current_detection_index = 0
-        
-        # Update video list item with checkmark
-        for i in range(self.video_list.rowCount()):
-            item = self.video_list.item(i, 0)
-            if item.data(Qt.ItemDataRole.UserRole) == self.current_video:
-                clean_text = item.text().replace('🔎 ', '').replace('✅ ', '')
-                item.setText(f"✅ {clean_text}")
-                break
-        
-        # Move to the next video
-        self.processed_videos += 1
-        self.current_video_index += 1
-
-        # Clean up the current thread and worker
-        self.processing_thread.quit()
-        self.processing_thread.wait()
-        self.processing_thread.deleteLater()
-        self.processing_worker.deleteLater()
-        self.processing_worker = None
-
-        # Process the next video or finish
-        QTimer.singleShot(0, self.process_next_video)
-
     def confirm_cancel_processing(self):
         if self._cancel_requested:
             return  # already stopping; the result arrives via the worker's signal
@@ -2840,13 +2799,6 @@ class MainWindow(QMainWindow):
         msg.exec()
         if tour := getattr(self, "_guided_tour", None):
             tour.acknowledge_processing_complete()
-
-    def go_to_review_from_popup(self, popup):
-        popup.accept()
-        self.reviewing_history = False
-        self.switch_detection_list(show_historical=True)
-        self.toggle_dropdown_display()
-        self.go_to_review_history()
 
     def show_detection(self, index): # Not in Use
         if 0 <= index < len(self.sorted_tracks):
@@ -3763,23 +3715,6 @@ class MainWindow(QMainWindow):
         self._sync_play_pause_button()
         self._update_edit_frame_button()
 
-    def update_button_position(self):
-        if self.frame_player and self.toggle_display_mode_button:
-            rect = self.frame_player.content_rect()
-            if rect.isNull():
-                return
-
-            # Convert from frame_player-local coords → global → back to parent coords
-            top_left = self.frame_player.mapToParent(rect.topLeft())
-            
-            # Position button near bottom-right inside the actual content rect
-            btn_x = top_left.x() + rect.width() - self.toggle_display_mode_button.width() - 13
-            btn_y = top_left.y() + rect.height() - self.toggle_display_mode_button.height() - 38
-
-            self.toggle_display_mode_button.move(btn_x, btn_y)
-
-        # layout.addWidget(self.toggle_display_mode_button)
-
     def update_frame_elements(self):
         if not hasattr(self, "frame_player"):
             return
@@ -4654,9 +4589,6 @@ class MainWindow(QMainWindow):
             minutes, seconds = divmod(remainder, 60)
             self.timer_label.setText(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
 
-    def generate_filename(self, track, new_label):
-        return f"{track['video_name']}_{new_label.lower()}{track['unique_id']}_time{track['time']}_det{track['detections']}_avgConf{int(track['avg_conf']*100):02d}_bestConf{int(track['best_conf']*100):02d}_len{track['length'].replace('ft', 'ft').replace('in', 'in')}.jpg"
-
     def update_frame_display(self, q_image):
         # First frame of this video arrived — switch the busy bar back to determinate.
         if getattr(self, "_awaiting_first_frame", False):
@@ -4736,72 +4668,6 @@ class MainWindow(QMainWindow):
         again, reintroduce it as its own action rather than overloading Save Changes.
         """
         self._save_historical_label_changes()
-
-    def ensure_track_consistency(self):
-        if len(self.tracks) != len(self.sorted_tracks):
-            logger.warning("Warning: Inconsistency detected between tracks and sorted_tracks")
-            self.tracks = dict(self.sorted_tracks)
-        
-        for key, track in self.sorted_tracks:
-            if key not in self.tracks:
-                logger.warning(f"Warning: Track {key} found in sorted_tracks but not in tracks")
-                self.tracks[key] = track
-
-        logger.info(f"Tracks consistency check complete. Total tracks: {len(self.tracks)}")
-
-    def _parse_historical_item_text(self, text: str):
-        """
-        Parses a historical list row like and returns dict with experiment folder name, video_basename, track_id.
-        """
-        # strip optional warning prefix
-        text = re.sub(r'^⚠️\s*', '', text).strip()
-
-        # Pull out Experiment, Video, ID (robust to spaces / dashes in video name)
-        m = re.search(
-            r'Experiment:\s*(?P<exp>.*?)\s*-\s*Video:\s*(?P<video>.*?)\s*-\s*ID:\s*(?P<id>\d+)',
-            text
-        )
-        if not m:
-            raise ValueError(f"Could not parse historical item text: {text}")
-
-        exp_disp = m.group('exp').strip()            # e.g. 2025/8/14 3:05:22 PM
-        video_basename = m.group('video').strip()    # e.g. clip.mp4
-        track_id = int(m.group('id'))
-
-        # Parse the human-readable timestamp back to datetime, then to folder format
-        # %m/%d handles unpadded numbers too.
-        try:
-            dt = datetime.strptime(exp_disp, "%Y/%m/%d %I:%M:%S %p")
-        except ValueError:
-            # As a last resort, parse with a regex (no external deps)
-            m2 = re.match(
-                r'(?P<Y>\d{4})/(?P<m>\d{1,2})/(?P<d>\d{1,2})\s+(?P<h>\d{1,2}):(?P<M>\d{2}):(?P<S>\d{2})\s+(?P<ampm>AM|PM)',
-                exp_disp
-            )
-            if not m2:
-                raise
-            Y = int(m2.group('Y'))
-            m_ = int(m2.group('m'))
-            d_ = int(m2.group('d'))
-            h  = int(m2.group('h'))
-            M  = int(m2.group('M'))
-            S  = int(m2.group('S'))
-            ampm = m2.group('ampm')
-            if ampm == 'PM' and h != 12:
-                h += 12
-            if ampm == 'AM' and h == 12:
-                h = 0
-            dt = datetime(Y, m_, d_, h, M, S)
-
-        experiment_folder = dt.strftime("%m%d%Y_%H%M%S")  # e.g. 08142025_150522
-        csv_name = f"{Path(video_basename).name}.csv"
-
-        return {
-            "experiment": experiment_folder,
-            "video_basename": video_basename,
-            "csv_name": csv_name,
-            "track_id": track_id,
-        }
 
     def _save_historical_label_changes(self, allow_no_changes=False, confirm_always=False):
         """
@@ -4920,9 +4786,6 @@ class MainWindow(QMainWindow):
         elif updated_files:
             self.update_detection_list()
         return True
-    def auto_upload_experiments(self):
-        pass
-
     def _auto_upload_enabled(self):
         return self.settings_obj.enable_auto_upload
 
