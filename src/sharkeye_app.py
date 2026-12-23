@@ -8,6 +8,16 @@ if __name__ == "__main__":
     multiprocessing.freeze_support()
 import sys
 import os
+if __name__ == "__main__":
+    # Native crashes (e.g. in the Apple GPU backend) leave a Python stack in
+    # <user data dir>/logs/crash.log. Enabled before the heavy imports below.
+    import log_config as _early_log_config
+    _early_log_config.enable_crash_log()
+    if "--probe-mps" in sys.argv[1:]:
+        # The Apple GPU startup check re-launches this (frozen) executable with this
+        # flag: run the check in this short-lived process, without Qt, and exit.
+        import mps_probe
+        sys.exit(mps_probe.main())
 import argparse
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
                              QPushButton, QFileDialog, QListWidget, QListWidgetItem, QLabel, QComboBox, 
@@ -35,6 +45,8 @@ from utility import (
     resource_path,
     get_results_dir,
     select_torch_device,
+    get_device_choice,
+    current_device_choice,
     get_writable_docs_dir,
     resolve_help_guide_path,
     read_local_doc_version,
@@ -439,6 +451,7 @@ class SettingsDialog(QDialog):
         self.category_list.addItem("Cloud Features")
         self.category_list.addItem("Accessibility")
         self.category_list.addItem("Playback Settings")
+        self.category_list.addItem("Processing Device")
         self.category_list.setFixedWidth(150)
         self.category_list.currentRowChanged.connect(self.switch_category)
         main_layout.addWidget(self.category_list)
@@ -452,6 +465,7 @@ class SettingsDialog(QDialog):
         self.cloud_feature_page = CloudUploadPage(self.settings_obj)
         self.accessibility_page = AccessibilityPage(self.settings_obj)
         self.playback_settings_page = PlaybackSettingsPage(self.settings_obj)
+        self.processing_device_page = ProcessingDevicePage(self.settings_obj)
         self.pages.addWidget(self.drone_settings_page)
         self.pages.addWidget(self.historical_settings_page)
         self.pages.addWidget(self.confidence_settings_page)
@@ -459,6 +473,7 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(self.cloud_feature_page)
         self.pages.addWidget(self.accessibility_page)
         self.pages.addWidget(self.playback_settings_page)
+        self.pages.addWidget(self.processing_device_page)
 
         main_layout.addWidget(self.pages)
         self.setLayout(main_layout)
@@ -1176,6 +1191,77 @@ class PlaybackSettingsPage(QWidget):
         self._select_speed(DEFAULT_PLAYBACK_SPEED)
         QMessageBox.information(
             self, "Reset", f"Playback settings reset (5 frames, {DEFAULT_PLAYBACK_SPEED:g}x)")
+
+
+class ProcessingDevicePage(QWidget):
+    """Settings → Processing Device: Automatic / Apple GPU (MPS) / CPU.
+
+    Stored as QSettings "processing_device" (auto | mps | cpu) and read once per
+    launch by utility.get_device_choice(); the SHARKEYE_DEVICE environment variable
+    overrides it. Saving "Automatic" also clears the cached Apple GPU check so it runs
+    again at the next launch.
+    """
+    OPTIONS = (("Automatic (recommended)", "auto"),
+               ("Apple GPU (MPS)", "mps"),
+               ("CPU", "cpu"))
+
+    def __init__(self, settings_obj, parent=None):
+        super().__init__(parent)
+        self.settings_obj = settings_obj
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        description = QLabel(
+            "Which processor runs the detection and measurement models.\n\n"
+            "Automatic uses an NVIDIA GPU if there is one. On a Mac it uses the Apple GPU "
+            "if it passes a quick check when SharkEye starts, and the CPU otherwise. "
+            "CPU always works but is several times slower. Choose CPU if SharkEye quits "
+            "unexpectedly while loading or processing.\n\n"
+            "Changes take effect the next time SharkEye starts."
+        )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        self.current_label = QLabel()
+        self.current_label.setWordWrap(True)
+        layout.addWidget(self.current_label)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Processing device:"))
+        self.combo = QComboBox()
+        for text, value in self.OPTIONS:
+            if value == "mps" and sys.platform != "darwin":
+                continue
+            self.combo.addItem(text, value)
+        saved = str(self.settings_obj.value("processing_device", "auto") or "auto")
+        index = self.combo.findData(saved)
+        self.combo.setCurrentIndex(index if index >= 0 else 0)
+        row.addWidget(self.combo)
+        save_btn = QPushButton("Save")
+        save_btn.clicked.connect(self.on_save)
+        row.addWidget(save_btn)
+        layout.addLayout(row)
+        self.refresh_current()
+
+    def refresh_current(self):
+        choice = current_device_choice()
+        text = (f"In use now: {choice.label} ({choice.reason})." if choice
+                else "In use now: not decided yet (models are still loading).")
+        if os.environ.get("SHARKEYE_DEVICE", "").strip().lower() not in ("", "auto"):
+            text += (f"\nThe SHARKEYE_DEVICE environment variable is set to "
+                     f"'{os.environ['SHARKEYE_DEVICE']}' and overrides this setting.")
+        self.current_label.setText(text)
+
+    def on_save(self):
+        value = self.combo.currentData()
+        self.settings_obj.setValue("processing_device", value)
+        if value == "auto":
+            self.settings_obj.remove("mps_probe_result")  # check the Apple GPU again
+        self.settings_obj.sync()
+        QMessageBox.information(self, "Saved",
+                                "Processing device saved. It takes effect the next time "
+                                "SharkEye starts.")
 
 
 class DetectionLabelsPage(QWidget):
@@ -2665,6 +2751,7 @@ class ModelLoader(QObject):
     failed = pyqtSignal(str, str, str)   # title, message, weights folder
     progress = pyqtSignal(object, object)  # done bytes, total bytes (0 = unknown)
     status = pyqtSignal(str)
+    device_chosen = pyqtSignal(str, str)  # device label, reason
 
     def __init__(self):
         super().__init__()
@@ -2709,7 +2796,11 @@ class ModelLoader(QObject):
 
         MODEL_PATH = weights_manager.detector_path()
         try:
-            device = select_torch_device()
+            # First torch-device decision of the process: on a Mac this may run the
+            # Apple GPU startup check (a child process) before MPS is touched here.
+            choice = get_device_choice()
+            self.device_chosen.emit(choice.label, choice.reason)
+            device = torch.device(choice.device)
             logger.info(f"Using device: {device}")
             model = YOLO(MODEL_PATH).to(device)
         except Exception as e:
@@ -3022,6 +3113,7 @@ class MainWindow(QMainWindow):
         self._model_loader.moveToThread(self._model_thread)
         self._model_thread.started.connect(self._model_loader.run)
         self._model_loader.status.connect(self._on_model_status)
+        self._model_loader.device_chosen.connect(self._on_device_chosen)
         self._model_loader.progress.connect(self._on_model_download_progress)
         self._model_loader.finished.connect(self._on_models_ready)
         self._model_loader.failed.connect(self._on_model_load_failed)
@@ -3030,6 +3122,18 @@ class MainWindow(QMainWindow):
             sig.connect(self._model_loader.deleteLater)
         self._model_thread.finished.connect(self._model_thread.deleteLater)
         self._model_thread.start()
+
+    def _on_device_chosen(self, label, reason):
+        """Show which device the models run on, and why, in the status bar."""
+        if not hasattr(self, "_device_label"):
+            self._device_label = QLabel()
+            self.statusBar().addPermanentWidget(self._device_label)
+        self._device_label.setText(f"Device: {label}")
+        self._device_label.setToolTip(f"{label}: {reason}\n"
+                                      "Change it in Settings → Processing Device.")
+        if label == "CPU" and "failed" in reason:
+            # A fallback the user should notice (CPU is several times slower).
+            self._device_label.setText(f"Device: CPU (Apple GPU failed a startup check)")
 
     def _set_model_status(self, text):
         """Show load/download state in the status bar, and on the Process button when
@@ -7585,7 +7689,16 @@ def run_smoke_test(report_path=''):
         apply_theme(app)
         window = MainWindow()
         log("MainWindow built")
-        device = select_torch_device()
+        if sys.platform == "darwin":
+            # Exercise the Apple GPU startup check's re-launch path (in a frozen app:
+            # the executable with --probe-mps). Informational: CI runners cannot use
+            # MPS, so a failed check is expected there.
+            import device_select
+            ok, detail = device_select.run_mps_probe(timeout=90)
+            log(f"Apple GPU startup check: {'passed' if ok else 'failed'} ({detail})")
+        choice = get_device_choice()
+        log(f"device: {choice.label} ({choice.reason})")
+        device = torch.device(choice.device)
         model = YOLO(MODEL_PATH).to(device)
         model(np.zeros((ORIGINAL_HEIGHT, ORIGINAL_WIDTH, 3), dtype=np.uint8), classes=[0], verbose=False)
         log(f"YOLO inference OK on {device}")

@@ -127,6 +127,49 @@ def get_logger(name):
     return logging.getLogger(name)
 
 
+# Native crash log: <user data dir>/logs/crash.log (macOS:
+# ~/Library/Application Support/SharkEye/logs/crash.log). Set by enable_crash_log().
+crash_log_path = None
+_crash_log_file = None
+
+
+def enable_crash_log():
+    """Point faulthandler at a durable file as early as possible in startup.
+
+    A native crash (Metal/MPS abort, segfault in a C extension) skips every Python
+    handler; faulthandler is the only thing that leaves a Python stack behind, and in
+    a windowed frozen app stderr goes nowhere. The file is appended to (one header per
+    launch) and kept open for the life of the process; it is moved to crash.log.1
+    once it passes 1 MB. Best effort: never raises.
+    """
+    global crash_log_path, _crash_log_file
+    if _crash_log_file is not None:
+        return crash_log_path
+    try:
+        import faulthandler
+        import platform
+        from datetime import datetime
+
+        from utility import get_user_data_dir
+
+        logs_dir = os.path.join(get_user_data_dir(), "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        path = os.path.join(logs_dir, "crash.log")
+        if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
+            os.replace(path, path + ".1")
+        f = open(path, "a", encoding="utf-8")
+        f.write(f"\n=== SharkEye start {datetime.now().isoformat(timespec='seconds')} "
+                f"pid {os.getpid()} macOS {platform.mac_ver()[0] or '-'} "
+                f"{platform.platform()} frozen={getattr(sys, 'frozen', False)} "
+                f"argv={sys.argv[1:]} ===\n")
+        f.flush()
+        faulthandler.enable(file=f, all_threads=True)
+        _crash_log_file, crash_log_path = f, path
+    except Exception:  # noqa: BLE001 - diagnostics must never stop the app
+        pass
+    return crash_log_path
+
+
 _crash_handlers_installed = False
 
 
@@ -155,6 +198,12 @@ def install_crash_handlers():
 
     # faulthandler dumps native tracebacks on fatal signals. Point it at the file
     # handler's stream when we have one so the C stack lands in the same log.
+    if _crash_log_file is not None:
+        # enable_crash_log() already sent native tracebacks to crash.log; keep that
+        # (it is not rotated, unlike the log file handler's stream).
+        log.info("Native crash tracebacks go to %s", crash_log_path)
+        _crash_handlers_installed = True
+        return
     try:
         import faulthandler
 

@@ -67,6 +67,8 @@ hidden_imports += collect_submodules("segment_anything")
 # spatial.distance, ConvexHull, plus what ultralytics needs). Forcing every submodule
 # and every scipy native lib in added tens of MB.
 hidden_imports += collect_submodules("av")           # PyAV: keyframe-scan decode path
+# Apple GPU startup check: imported lazily / only under __main__, so name them.
+hidden_imports += ["device_select", "mps_probe"]
 # If you truly use these, uncomment; otherwise leave out to avoid build errors
 # hidden_imports += ["lapx", "dask"]
 
@@ -210,6 +212,14 @@ exe = EXE(
     icon=icon_file,
 )
 
+# Apple Silicon: the bundled torch / numpy / scipy / PyAV wheels are built for macOS
+# 14 (LC_BUILD_VERSION minos 14.0), so say so; older macOS then refuses to open the app
+# with a clear message instead of crashing. compile-app_macOS_M1.yaml checks every
+# native library against this floor. The Intel build uses older wheels: not set there.
+import platform as _platform
+_min_macos_plist = ({"LSMinimumSystemVersion": "14.0"}
+                    if sys.platform == "darwin" and _platform.machine() == "arm64" else {})
+
 if sys.platform.startswith("darwin"):
     app = BUNDLE(
         exe,
@@ -225,6 +235,7 @@ if sys.platform.startswith("darwin"):
             "NSAppleScriptEnabled": False,
             "CFBundleShortVersionString": "1.0.0",
             "CFBundleVersion": "1.0.0",
+            **_min_macos_plist,
             "LSBackgroundOnly": False,
             "CFBundleDocumentTypes": [],
             "NSCameraUsageDescription": "This app requires camera access to process video files.",
