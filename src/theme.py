@@ -42,24 +42,48 @@ def warning_text_color() -> str:
 
 
 # --- Icon helpers ----------------------------------------------------------
+# Device pixel ratios an icon carries pixmaps for. QIcon picks the closest one for the
+# screen it is drawn on, so a 1x icon is never upscaled on a Retina/HiDPI display and the
+# icon stays sharp when the window moves between monitors (audit A4).
+_ICON_SCALES = (1.0, 2.0, 3.0)
+# Opacity of the Disabled-mode pixmap, so icons in disabled widgets look disabled (A9).
+_DISABLED_OPACITY = 0.35
+
+
+def _render_tinted(renderer, width, height, color, scale, opacity=1.0):
+    pixmap = QPixmap(max(1, round(width * scale)), max(1, round(height * scale)))
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    tint = QColor(color)
+    tint.setAlphaF(tint.alphaF() * opacity)
+    painter.fillRect(pixmap.rect(), tint)
+    painter.end()
+    pixmap.setDevicePixelRatio(scale)
+    return pixmap
+
+
 def colored_svg_icon(svg_path: str, color: QColor, size: int | QSize = 16) -> QIcon:
     """Render an SVG tinted to a solid ``color`` (used to theme monochrome glyphs).
 
     ``size`` may be an int (square) or a ``QSize`` to preserve a non-square aspect ratio.
+    The icon holds pixmaps at 1x, 2x and 3x (and a faded Disabled-mode set), so it is
+    sharp at any device pixel ratio.
     """
     renderer = QSvgRenderer(svg_path)
     if isinstance(size, QSize):
         width, height = max(size.width(), 1), max(size.height(), 1)
     else:
         width = height = max(int(size), 1)
-    pixmap = QPixmap(width, height)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    renderer.render(painter)
-    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-    painter.fillRect(pixmap.rect(), color)
-    painter.end()
-    return QIcon(pixmap)
+    icon = QIcon()
+    for scale in _ICON_SCALES:
+        icon.addPixmap(_render_tinted(renderer, width, height, color, scale))
+        icon.addPixmap(
+            _render_tinted(renderer, width, height, color, scale, _DISABLED_OPACITY),
+            QIcon.Mode.Disabled,
+        )
+    return icon
 
 
 def colored_svg_icon_fit(
