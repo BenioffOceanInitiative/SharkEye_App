@@ -431,13 +431,34 @@ class QComboBox(QComboBox):
     # def _save_previous_text(self):
     #     self.previous_text = self.currentText()
 
+def settings_action_row(*buttons):
+    """The Save/Reset row every Settings page ends with: right-aligned, equal widths,
+    Reset before Save, Save as the default button (audit A6; each page used to build
+    its own row, with widths from 105 to 490 px)."""
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 8, 0, 0)
+    row.addStretch(1)
+    width = max(b.sizeHint().width() for b in buttons) if buttons else 0
+    for button in buttons:
+        button.setMinimumWidth(max(width, 110))
+        if button.text() == "Save":
+            button.setDefault(True)
+        row.addWidget(button)
+    return row
+
+
 class SettingsDialog(QDialog):
     settings_updated = pyqtSignal()
 
-    def __init__(self, settings_obj):
-        super().__init__()
+    def __init__(self, settings_obj, parent=None):
+        # Parented, so it opens centred over the main window, is modal to it and has
+        # no taskbar entry of its own (was parentless at a fixed 100,100; audit A6).
+        super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setGeometry(100, 100, 800, 500)
+        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 800, 500)
+        self.setMinimumSize(560, 360)
+        self.resize(min(860, avail.width() - 40), min(540, avail.height() - 40))
         self.settings_obj = settings_obj
         
         main_layout = QHBoxLayout(self)
@@ -452,7 +473,9 @@ class SettingsDialog(QDialog):
         self.category_list.addItem("Accessibility")
         self.category_list.addItem("Playback Settings")
         self.category_list.addItem("Processing Device")
-        self.category_list.setFixedWidth(150)
+        self.category_list.setFixedWidth(170)
+        # Rows as tall as the rest of the app's lists (were ~15 px).
+        self.category_list.setStyleSheet("QListWidget::item { padding: 6px 4px; }")
         self.category_list.currentRowChanged.connect(self.switch_category)
         main_layout.addWidget(self.category_list)
 
@@ -466,14 +489,24 @@ class SettingsDialog(QDialog):
         self.accessibility_page = AccessibilityPage(self.settings_obj)
         self.playback_settings_page = PlaybackSettingsPage(self.settings_obj)
         self.processing_device_page = ProcessingDevicePage(self.settings_obj)
-        self.pages.addWidget(self.drone_settings_page)
-        self.pages.addWidget(self.historical_settings_page)
-        self.pages.addWidget(self.confidence_settings_page)
-        self.pages.addWidget(self.detection_labels_page)
-        self.pages.addWidget(self.cloud_feature_page)
-        self.pages.addWidget(self.accessibility_page)
-        self.pages.addWidget(self.playback_settings_page)
-        self.pages.addWidget(self.processing_device_page)
+        self.page_widgets = [
+            self.drone_settings_page,
+            self.historical_settings_page,
+            self.confidence_settings_page,
+            self.detection_labels_page,
+            self.cloud_feature_page,
+            self.accessibility_page,
+            self.playback_settings_page,
+            self.processing_device_page,
+        ]
+        # Each page scrolls instead of being squeezed when the dialog is small or the
+        # system font is large (audit A10).
+        for page in self.page_widgets:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidget(page)
+            self.pages.addWidget(scroll)
 
         main_layout.addWidget(self.pages)
         self.setLayout(main_layout)
@@ -482,8 +515,9 @@ class SettingsDialog(QDialog):
 
     def switch_category(self, index):
         self.pages.setCurrentIndex(index)
-        if self.pages.currentWidget() in (self.cloud_feature_page, self.historical_settings_page):
-            self.pages.currentWidget().populate_experiment_table()
+        page = self.page_widgets[index] if 0 <= index < len(self.page_widgets) else None
+        if page in (self.cloud_feature_page, self.historical_settings_page):
+            page.populate_experiment_table()
 
     def closeEvent(self, event):
         self.drone_settings_page.save_settings()
@@ -1045,13 +1079,12 @@ class ConfidencePage(QWidget):
         self.confidence_threshold = self.settings_obj.value("confidence_threshold")
         self.min_frames = self.settings_obj.value("min_frames")
 
-        form_layout = QGridLayout(self)
-
-        # Tighten spacing and margins
-        form_layout.setContentsMargins(10, 10, 10, 10)  # (left, top, right, bottom)
-        form_layout.setVerticalSpacing(4)
-        form_layout.setHorizontalSpacing(6)
-        form_layout.setAlignment(Qt.AlignmentFlag.AlignTop)  # Align the layout to the top
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(10, 10, 10, 10)
+        form_layout = QGridLayout()
+        form_layout.setVerticalSpacing(6)
+        form_layout.setHorizontalSpacing(8)
+        form_layout.setColumnStretch(1, 1)
 
         # Input fields
         self.confidence_input = QLineEdit(self.confidence_threshold)
@@ -1070,13 +1103,12 @@ class ConfidencePage(QWidget):
         # Add widgets
         form_layout.addWidget(QLabel("Enter Confidence Threshold:"), 0, 0)
         form_layout.addWidget(self.confidence_input, 0, 1)
-        form_layout.addWidget(QLabel("Minimum Frames:"), 1, 0)
+        # Not "Minimum Frames:": Playback Settings has a different setting by that name.
+        form_layout.addWidget(QLabel("Minimum frames for a detection:"), 1, 0)
         form_layout.addWidget(self.min_frames_input, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
-
-        # Optional: shrink to fit contents
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        page_layout.addLayout(form_layout)
+        page_layout.addStretch(1)
+        page_layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def on_save(self):
         conf_text = self.confidence_input.text().strip()
@@ -1096,10 +1128,10 @@ class ConfidencePage(QWidget):
         try:
             min_val = int(min_text)
         except ValueError:
-            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for Minimum Frames.")
+            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for minimum frames for a detection.")
             return
         if min_val < 1:
-            QMessageBox.warning(self, "Invalid Range", "Minimum Frames must be >= 1.")
+            QMessageBox.warning(self, "Invalid Range", "Minimum frames for a detection must be >= 1.")
             return
 
         self.settings_obj.setValue("confidence_threshold", f"{conf_val:.2f}")
@@ -1111,7 +1143,7 @@ class ConfidencePage(QWidget):
         self.settings_obj.setValue("min_frames", "5")
         self.confidence_input.setText(self.settings_obj.value("confidence_threshold"))
         self.min_frames_input.setText(self.settings_obj.value("min_frames"))
-        QMessageBox.information(self, "Reset", "Confidence threshold reset to 0.40 and Minimum Frames reset to 5")
+        QMessageBox.information(self, "Reset", "Confidence threshold reset to 0.40 and Minimum frames for a detection reset to 5")
 
 
 class PlaybackSettingsPage(QWidget):
@@ -1122,7 +1154,6 @@ class PlaybackSettingsPage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         description = QLabel(
             "Minimum frame count for playback: animations with fewer frames than this value "
@@ -1151,15 +1182,14 @@ class PlaybackSettingsPage(QWidget):
         save_btn.clicked.connect(self.on_save)
         reset_btn.clicked.connect(self.on_reset)
 
-        form_layout.addWidget(QLabel("Minimum Frames:"), 0, 0)
+        form_layout.setColumnStretch(1, 1)
+        form_layout.addWidget(QLabel("Minimum frames to animate:"), 0, 0)
         form_layout.addWidget(self.playback_min_frames_input, 0, 1)
         form_layout.addWidget(QLabel("Default Speed:"), 1, 0)
         form_layout.addWidget(self.playback_speed_combo, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
         layout.addLayout(form_layout)
-
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        layout.addStretch(1)
+        layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def _select_speed(self, value):
         try:
@@ -1174,10 +1204,10 @@ class PlaybackSettingsPage(QWidget):
         try:
             min_val = int(text)
         except ValueError:
-            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for Minimum Frames.")
+            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for minimum frames to animate.")
             return
         if min_val < 1:
-            QMessageBox.warning(self, "Invalid Range", "Minimum Frames must be >= 1.")
+            QMessageBox.warning(self, "Invalid Range", "Minimum frames to animate must be >= 1.")
             return
 
         self.settings_obj.setValue("playback_min_frames", str(min_val))
@@ -1210,7 +1240,6 @@ class ProcessingDevicePage(QWidget):
         self.settings_obj = settings_obj
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         description = QLabel(
             "Which processor runs the detection and measurement models.\n\n"
@@ -1237,11 +1266,12 @@ class ProcessingDevicePage(QWidget):
         saved = str(self.settings_obj.value("processing_device", "auto") or "auto")
         index = self.combo.findData(saved)
         self.combo.setCurrentIndex(index if index >= 0 else 0)
-        row.addWidget(self.combo)
+        row.addWidget(self.combo, 1)
+        layout.addLayout(row)
         save_btn = QPushButton("Save")
         save_btn.clicked.connect(self.on_save)
-        row.addWidget(save_btn)
-        layout.addLayout(row)
+        layout.addStretch(1)
+        layout.addLayout(settings_action_row(save_btn))
         self.refresh_current()
 
     def refresh_current(self):
@@ -1299,7 +1329,7 @@ class DetectionLabelsPage(QWidget):
 
         reset_btn = QPushButton("Reset to Default")
         reset_btn.clicked.connect(self.reset_to_default)
-        layout.addWidget(reset_btn)
+        layout.addLayout(settings_action_row(reset_btn))
 
         self.refresh_list()
 
@@ -1407,10 +1437,11 @@ class AccessibilityPage(QWidget):
         self.text_thickness = int(self.settings_obj.value("text_thickness", "2"))
         self.text_scale = float(self.settings_obj.value("text_scale", "2.0"))
 
-        outer_layout = QHBoxLayout(self)
-        outer_layout.setContentsMargins(10, 10, 10, 10)
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(10, 10, 10, 10)
+        outer_layout = QHBoxLayout()
         outer_layout.setSpacing(16)
-        outer_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        page_layout.addLayout(outer_layout)
 
         form_layout = QGridLayout()
         form_layout.setVerticalSpacing(10)
@@ -1420,7 +1451,8 @@ class AccessibilityPage(QWidget):
         # Color picker for annotation color
         color_label = QLabel("Annotation Color (RGB):")
         self.color_button = QPushButton()
-        self.color_button.setFixedSize(80, 30)
+        self.color_button.setFixedHeight(30)
+        self.color_button.setMinimumWidth(80)
         self.update_color_button()
         self.color_button.clicked.connect(self.pick_color)
         form_layout.addWidget(color_label, 0, 0)
@@ -1454,9 +1486,8 @@ class AccessibilityPage(QWidget):
         save_btn.clicked.connect(self.on_save)
         reset_btn.clicked.connect(self.on_reset)
 
-        form_layout.addWidget(reset_btn, 4, 0)
-        form_layout.addWidget(save_btn, 4, 1)
-        outer_layout.addLayout(form_layout)
+        form_layout.setColumnStretch(1, 1)
+        outer_layout.addLayout(form_layout, 1)
 
         # Live preview so the numeric fields stop being a guessing game — it is drawn
         # with the same cv2 calls the clip exporter uses, so what you see here is what
@@ -1477,7 +1508,8 @@ class AccessibilityPage(QWidget):
         self.text_scale_input.textChanged.connect(self.update_preview)
         self.update_preview()
 
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        page_layout.addStretch(1)
+        page_layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def _current_preview_values(self):
         """Read the live field values, falling back to the last saved ones while a field
@@ -3082,7 +3114,7 @@ class MainWindow(QMainWindow):
                 combo.blockSignals(False)
 
     def load_drone_settings(self):
-        settings_dialog = SettingsDialog(self.settings_obj)
+        settings_dialog = SettingsDialog(self.settings_obj, self)
         settings_dialog.settings_updated.connect(self.update_available_drones)
         settings_dialog.detection_labels_page.labels_updated.connect(self.refresh_label_combos)
         settings_dialog.exec()
