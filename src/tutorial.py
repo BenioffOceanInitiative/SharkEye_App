@@ -1867,7 +1867,7 @@ class GuidedTour(QObject):
         if not getattr(mw, "mask_active", False):
             if mw.frame_player.has_mask():
                 mw.frame_player.set_mask_visible(True)
-            mw.mask_active = True
+            mw.review_page.mask_active = True
             mw.update_frame_elements()
         mw._update_edit_frame_button()
         btn = mw.edit_frame_button
@@ -1890,7 +1890,7 @@ class GuidedTour(QObject):
 
     def _prepare_mask_toggle_ui(self) -> None:
         mw = self.window
-        mw.mask_active = False
+        mw.review_page.mask_active = False
         if mw.frame_player.has_mask():
             mw.frame_player.set_mask_visible(False)
         switch = mw.toggle_display_switch
@@ -1978,7 +1978,7 @@ class GuidedTour(QObject):
     def _step_return_home(self) -> None:
         btn = self.window.banner_left_button
         # Confirm clears confirming_detections; ensure Home is visible for this tip.
-        self.window.confirming_detections = False
+        self.window.review_page.confirming_detections = False
         if hasattr(self.window, "_apply_review_ui_state"):
             self.window._apply_review_ui_state()
         btn.setVisible(True)

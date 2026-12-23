@@ -19,7 +19,6 @@ from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel, QMessageBox,
                              QProgressBar, QPushButton, QSizePolicy, QVBoxLayout)
 
-import utility
 from log_config import get_logger
 from segmentation.segmentation_model import release_sam_model
 from tutorial import count_tracks_in_experiment_dir, sample_results_path
@@ -28,14 +27,10 @@ from sharkeye.formatting import _csv_value_is_empty, _strip_status_emoji, format
 from sharkeye.storage.experiment import (ExperimentStore, _remove_partial_video_outputs,
                                          default_experiment_note)
 from sharkeye.ui.background import retire_thread
+from sharkeye.ui.pages.common import experiment_store
 from sharkeye.ui.pages.home import ADD_DRONE_SENTINEL
 
 logger = get_logger("sharkeye.app")
-
-
-def experiment_store():
-    """An ExperimentStore over the current results folder (resolved on each call)."""
-    return ExperimentStore(utility.get_results_dir())
 
 
 @dataclass
@@ -569,7 +564,7 @@ class ProcessingController(QObject):
         self._advance_after_video()
 
     def _advance_after_video(self):
-        self.win.current_detection_index = 0
+        self.win.review_page.current_detection_index = 0
         
         # Move to the next video
         self.processed_videos += 1
@@ -602,23 +597,23 @@ class ProcessingController(QObject):
             if getattr(self.win, "_guided_tour", None) is not None:
                 self._seed_tutorial_sample_results_if_needed()
             # Sort tracks before showing review widget
-            self.win.sort_tracks()
+            self.win.review_page.sort_tracks()
             # Update detection list
-            self.win.update_detection_list()
+            self.win.review_page.update_detection_list()
             # Show first detection if available
             self.finish_processing()
             # Automatically show review widget after processing
             self.win.stack_widget.setCurrentWidget(self.win.review_widget)
-            self.win.confirming_detections = True
-            self.win.reviewing_history = False
+            self.win.review_page.confirming_detections = True
+            self.win.review_page.reviewing_history = False
             self.win.toggle_banner_buttons()
-            self.win.switch_detection_list(show_historical=True)
-            self.win.setup_review_dropdown(
+            self.win.review_page.switch_detection_list(show_historical=True)
+            self.win.review_page.setup_review_dropdown(
                 select_experiment=os.path.basename(self.current_output_dir)
             )
-            self.win.edit_mode = False
-            self.win.render_historical_experiments()
-            self.win._enable_review_frame_controls()
+            self.win.review_page.edit_mode = False
+            self.win.review_page.render_historical_experiments()
+            self.win.review_page._enable_review_frame_controls()
             if tour := getattr(self.win, "_guided_tour", None):
                 tour.on_review_ui_ready()
 
