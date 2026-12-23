@@ -26,6 +26,8 @@ to grab-through — the keyframe path can never regress a run that used to work.
 """
 
 import os
+import queue
+import threading
 
 import av
 
@@ -45,6 +47,98 @@ _DEFAULT_ENABLED = "1"
 # expires. Expressed in seconds (not a frame count) so it holds across fps and any
 # change to dense_stride — a fixed count silently shrinks the hold when either changes.
 _DENSE_HOLD_SECONDS = 2.5
+
+
+# Decode prefetch: a producer thread decodes (and colour-converts) the next sampled
+# frame while the consumer runs YOLO on the current one, so the loop costs about
+# max(decode, YOLO) per frame instead of their sum. PyAV releases the GIL inside
+# libav decode / swscale, and YOLO on MPS/CUDA mostly waits on the GPU, so the two
+# overlap. The frames yielded are exactly the frames the serial path yields: which
+# frames are taken depends only on the mode (scan or dense) and the stride, never on
+# the detection result, so the producer can pick them ahead of time. A mode switch
+# throws away at most `_PREFETCH_DEPTH` already-decoded frames, then seeks as before.
+# SHARKEYE_DECODE_PREFETCH=0 restores the serial decode.
+_PREFETCH_DEPTH = 2
+
+
+def decode_prefetch_requested():
+    return os.environ.get("SHARKEYE_DECODE_PREFETCH", "1") == "1"
+
+
+class _DecodeAhead:
+    """Iterate ``(idx, bgr_array)`` for the frames ``take(idx)`` accepts, decoded on a
+    background thread up to ``_PREFETCH_DEPTH`` frames ahead.
+
+    ``take`` is called on the producer thread, in decode order; it must be a pure
+    function of the index sequence (see the module note above). ``close()`` stops the
+    producer and waits for it, so the caller may ``seek()`` or close the container
+    afterwards: the container is never used from two threads at once.
+    """
+
+    _END = object()
+
+    def __init__(self, container, stream, index_of, take, threaded=True):
+        self._container = container
+        self._stream = stream
+        self._index_of = index_of
+        self._take = take
+        self._threaded = threaded
+        self._stop = threading.Event()
+        self._q = queue.Queue(maxsize=_PREFETCH_DEPTH)
+        self._thread = None
+        if threaded:
+            self._thread = threading.Thread(target=self._produce, name="sharkeye-decode",
+                                            daemon=True)
+            self._thread.start()
+
+    def _frames(self):
+        for frame in self._container.decode(self._stream):
+            if self._stop.is_set():
+                return
+            idx = self._index_of(frame)
+            if self._take(idx):
+                yield idx, frame.to_ndarray(format='bgr24')
+
+    def _put(self, item):
+        while not self._stop.is_set():
+            try:
+                self._q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _produce(self):
+        try:
+            for item in self._frames():
+                if not self._put(item):
+                    return
+            self._put(self._END)
+        except BaseException as e:  # surfaced to the consumer, never lost
+            self._put(e)
+
+    def __iter__(self):
+        if not self._threaded:
+            yield from self._frames()
+            return
+        while True:
+            item = self._q.get()
+            if item is self._END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    def close(self):
+        self._stop.set()
+        if self._thread is not None:
+            while self._thread.is_alive():
+                try:  # unblock a producer waiting on a full queue
+                    while True:
+                        self._q.get_nowait()
+                except queue.Empty:
+                    pass
+                self._thread.join(timeout=0.05)
 
 
 def keyframe_sampling_requested():
@@ -137,6 +231,7 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
     state); decode resumes from a keyframe at/*before* the target and frames before
     the intended index are dropped.
     """
+    prefetch = decode_prefetch_requested()
     time_base = stream.time_base
     fps = float(stream.average_rate)
     total_frames = stream.frames or 0
@@ -189,6 +284,7 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
         if had_det:
             segs[-1]['detections'] += 1
 
+    ahead = None
     try:
         mode = 'scan'
         next_scan_index = 0        # skip keyframes already covered by a dense window
@@ -197,11 +293,10 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
                 stream.codec_context.skip_frame = 'NONKEY'
                 seek_to(next_scan_index)
                 switched = False
-                for frame in container.decode(stream):
-                    idx = index_of(frame)
-                    if idx < next_scan_index:
-                        continue
-                    arr = frame.to_ndarray(format='bgr24')
+                start = next_scan_index
+                ahead = _DecodeAhead(container, stream, index_of,
+                                     lambda i, start=start: i >= start, threaded=prefetch)
+                for idx, arr in ahead:
                     stats['sampled_frames'] += 1
                     had_detection = yield idx, arr
                     # Attribute the ~GOP of undecoded frames to acceleration.
@@ -212,6 +307,7 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
                         stats['mode_switches'] += 1
                         switched = True
                         break
+                ahead.close()  # producer stopped before the next seek
                 if not switched:
                     break  # scan exhausted the stream
             else:  # dense
@@ -219,12 +315,17 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
                 seek_to(dense_start)
                 empties = 0
                 last_idx = dense_start
-                want = dense_start
-                for frame in container.decode(stream):
-                    idx = index_of(frame)
-                    if idx < want:
-                        continue
-                    arr = frame.to_ndarray(format='bgr24')
+                # Every dense_stride-th frame from dense_start; decided on the
+                # producer thread, identical to the old `want = idx + dense_stride`.
+                want = [dense_start]
+
+                def take_dense(i, want=want):
+                    if i < want[0]:
+                        return False
+                    want[0] = i + dense_stride
+                    return True
+                ahead = _DecodeAhead(container, stream, index_of, take_dense, threaded=prefetch)
+                for idx, arr in ahead:
                     stats['sampled_frames'] += 1
                     had_detection = yield idx, arr
                     record('full', idx, idx + dense_stride, had_detection)
@@ -232,11 +333,15 @@ def _keyframe_gen(container, stream, dense_stride, dense_hold_seconds):
                     empties = 0 if had_detection else empties + 1
                     if empties >= dense_empty_limit:
                         break
-                    want = idx + dense_stride
+                ahead.close()  # producer stopped before the next seek
                 mode = 'scan'
                 stats['mode_switches'] += 1
                 next_scan_index = last_idx + 1
     finally:
+        # Stop the producer before closing the container it decodes from (also on
+        # an early generator close, e.g. a cancelled run).
+        if ahead is not None:
+            ahead.close()
         container.close()
 
     return stats
