@@ -184,10 +184,6 @@ from sharkeye.pipeline import batch as _batch
 from sharkeye.pipeline.batch import get_video_length, find_videos, write_output_csv
 
 
-# Trailing entry in the home screen's drone dropdown that opens the Add New Drone dialog.
-ADD_DRONE_ITEM_TEXT = "➕ Add New Drone…"
-ADD_DRONE_SENTINEL = "__add_drone__"
-
 
 
 # UPDATE_ENDPOINT (sharkeye.config) is the Cloud Function that serves version checks +
@@ -250,6 +246,9 @@ from sharkeye.ui.upload import _ACTIVE_UPLOAD_JOBS, UploadJob, start_background_
 from sharkeye.services.updates import check_version, sync_help_docs as _sync_help_docs
 from sharkeye.ui.background import BackgroundTask, retire_thread
 from sharkeye.ui.frame_player import FramePlayer
+# The screens (refactor step 8): each page is its own class under sharkeye.ui.pages.
+from sharkeye.ui.pages.home import (HomePage, VideoQueueTable, DraggableListWidget, PRIMARY_BUTTON,
+                                    ADD_DRONE_ITEM_TEXT, ADD_DRONE_SENTINEL)
 
 
 def get_annotation_settings(settings_obj):
@@ -871,45 +870,6 @@ class VideoProcessingWorker(QObject):
         write_detections_csv(tracks, output_dir, tracker, **self._csv_context())
 
 
-class VideoQueueTable(QTableWidget):
-    """The Home video queue: a QTableWidget that shows a hint while it is empty."""
-
-    EMPTY_HINT = "No videos yet.\nClick Select Video(s) to add drone footage."
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.rowCount() == 0:
-            painter = QPainter(self.viewport())
-            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
-            painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, self.EMPTY_HINT)
-            painter.end()
-
-
-# Accent for the one primary action on a screen (Home: Process Videos). Palette-relative,
-# so it follows the light/dark theme and the OS accent colour.
-PRIMARY_BUTTON = (
-    "QPushButton#primaryAction { background: palette(highlight); color: palette(highlighted-text);"
-    " border: none; border-radius: 5px; padding: 6px 16px; font-weight: 600; }"
-    "QPushButton#primaryAction:disabled { background: palette(button); color: palette(mid);"
-    " border: 1px solid palette(mid); }"
-)
-
-
-class DraggableListWidget(QListWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
-        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-
-    def dropEvent(self, event):
-        super().dropEvent(event)
-        self.updateInternalOrder()
-
-    def updateInternalOrder(self):
-        # This method will be implemented in the MainWindow class
-        pass
-
-
 class ModelLoader(QObject):
     """Downloads missing weights, then loads + warms up YOLO and SAM, on a background
     thread so app launch is not blocked by the download, the ~375MB SAM checkpoint
@@ -1019,6 +979,22 @@ class ModelLoader(QObject):
 class MainWindow(QMainWindow):
     resized = pyqtSignal()
 
+    # The screens' widgets and state used to be MainWindow attributes. Code outside the
+    # app that drives the window (headless_review_harness.py, the screenshot driver,
+    # tests) still reads them there: an attribute the window does not have is looked up
+    # on its pages. App code itself names the page (self.home_page.video_list).
+    _PAGES = ("home_page",)
+
+    def __getattr__(self, name):
+        for page_name in type(self)._PAGES:
+            page = self.__dict__.get(page_name)
+            if page is not None:
+                try:
+                    return getattr(page, name)
+                except AttributeError:
+                    pass
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SharkEye")
@@ -1087,7 +1063,7 @@ class MainWindow(QMainWindow):
 
     def load_drone_settings(self):
         settings_dialog = SettingsDialog(self.settings_obj, self)
-        settings_dialog.settings_updated.connect(self.update_available_drones)
+        settings_dialog.settings_updated.connect(self.home_page.update_available_drones)
         settings_dialog.detection_labels_page.labels_updated.connect(self.refresh_label_combos)
         settings_dialog.exec()
         # Pick up a default-speed change made in Playback Settings without needing a restart.
@@ -1227,7 +1203,7 @@ class MainWindow(QMainWindow):
         self.setup_home_banner()
         self.setup_content_widget()
         self.setup_stack_widget()
-        self.setup_home_page()
+        self.home_page.setup_home_page()
         self.setup_review_widget()
         setup_tutorial_tooltips(self)
 
@@ -1338,7 +1314,7 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().clearMessage()
         if self._pending_start and text:
-            self.process_button.setText(text)
+            self.home_page.process_button.setText(text)
 
     def _on_model_status(self, text):
         self._set_model_status(text)
@@ -1352,8 +1328,8 @@ class MainWindow(QMainWindow):
         self._set_model_status(text)
 
     def _restore_process_button(self):
-        self.process_button.setEnabled(True)
-        self.process_button.setText("Process Videos")
+        self.home_page.process_button.setEnabled(True)
+        self.home_page.process_button.setText("Process Videos")
 
     def _on_models_ready(self, model):
         """Runs on the main thread once background loading finishes."""
@@ -1542,163 +1518,21 @@ class MainWindow(QMainWindow):
         # Add the content widget to the main layout
         self.layout.addWidget(self.content_widget, 1)
 
-        self.home_widget = QWidget()
+        self.home_page = HomePage(self)
+        self.home_widget = self.home_page
         self.review_widget = QWidget()
 
         self.stack_widget.addWidget(self.home_widget)
         self.stack_widget.addWidget(self.review_widget)
-    
-    def update_available_drones(self, select_drone=None):
-        value = self.settings_obj.stored(Key.DRONE_SETTINGS)
-        if not value:
-            return  # No drones saved yet
-
-        try:
-            drone_data = json.loads(value)
-            drone_names = list(drone_data.keys())
-        except (json.JSONDecodeError, TypeError):
-            drone_names = []
-
-        self.drone_select.clear()
-        self.drone_select.addItems(drone_names)
-
-        # Trailing shortcut into the Add New Drone dialog, so users don't have to dig
-        # through Settings just to register the drone they're about to process with.
-        self.drone_select.addItem(ADD_DRONE_ITEM_TEXT)
-        self.drone_select.setItemData(
-            self.drone_select.count() - 1, ADD_DRONE_SENTINEL, Qt.ItemDataRole.UserRole
-        )
-
-        # Never restore onto the sentinel — findText only matches real drone names.
-        preferred = select_drone or self.settings_obj.last_drone_type
-        if preferred:
-            idx = self.drone_select.findText(str(preferred))
-            if idx >= 0:
-                self.drone_select.setCurrentIndex(idx)
-
-    def on_drone_selected(self, index):
-        """Handle the trailing "Add New Drone…" entry in the drone dropdown.
-
-        Wired to `activated` (user-initiated only) rather than `currentIndexChanged`, so
-        repopulating the combo programmatically can never pop the dialog.
-        """
-        if self.drone_select.itemData(index, Qt.ItemDataRole.UserRole) != ADD_DRONE_SENTINEL:
-            self._last_drone_index = index
-            return
-
-        dialog = NewDroneDialog(self)
-        added_name = None
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            drone_name, width, height, fov_input = dialog.get_inputs()
-            error = add_drone_to_settings(self.settings_obj, drone_name, width, height, fov_input)
-            if error:
-                QMessageBox.warning(self, "Invalid Input", error)
-            else:
-                added_name = drone_name.strip()
-
-        if added_name:
-            self.update_available_drones(select_drone=added_name)
-        else:
-            # Cancelled or rejected: fall back to whatever was selected before.
-            self.drone_select.setCurrentIndex(min(getattr(self, "_last_drone_index", 0),
-                                                  max(self.drone_select.count() - 2, 0)))
-        self._last_drone_index = self.drone_select.currentIndex()
-
-    # Widest the Home form grows; beyond this the column stays centred (audit A3).
-    HOME_MAX_CONTENT_WIDTH = 860
-
-    def setup_home_page(self):
-        # A centred column with a maximum width: on a wide window the inputs no longer
-        # stretch to 1800+ px and the video list, not empty space, takes the height.
-        outer = QHBoxLayout(self.home_widget)
-        outer.setContentsMargins(0, 12, 0, 0)
-        column = QWidget()
-        column.setMaximumWidth(self.HOME_MAX_CONTENT_WIDTH)
-        column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        outer.addStretch(1)
-        outer.addWidget(column, 100)
-        outer.addStretch(1)
-        layout = QVBoxLayout(column)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Select Video(s) and Remove All side by side
-        select_row = QHBoxLayout()
-        self.select_videos_button = QPushButton("Select Video(s)")
-        self.select_videos_button.clicked.connect(self.select_videos)
-        select_row.addWidget(self.select_videos_button, 1)
-
-        self.remove_all_button = QPushButton("Remove All Videos")
-        self.remove_all_button.clicked.connect(self.remove_all_videos)
-        self.remove_all_button.setEnabled(False)  # Initially disabled
-        self.remove_all_button.setVisible(False)  # Only shown once videos are selected
-        select_row.addWidget(self.remove_all_button)
-        layout.addLayout(select_row)
-
-        self.video_list = VideoQueueTable()
-        self.video_list.setShowGrid(False)
-        self.video_list.verticalHeader().setVisible(False)
-        self.video_list.horizontalHeader().setVisible(False)
-        self.video_list.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        self.video_list.setMinimumHeight(120)
-        
-        # Set table headers
-        self.video_list.setColumnCount(2)
-        
-        self.video_list.updateInternalOrder = self.update_video_order
-        # The list takes the free height (was capped at 250 px with a stretch below it).
-        layout.addWidget(self.video_list, 1)
-
-        # Drone Dropdown
-        form_layout = QGridLayout()
-        form_layout.setColumnStretch(1, 1)
-
-        form_layout.addWidget(QLabel("Select Drone Model:"), 0, 0)
-        self.drone_select = TrackingComboBox()
-        self.update_available_drones()
-        self._last_drone_index = self.drone_select.currentIndex()
-        self.drone_select.activated.connect(self.on_drone_selected)
-        self.drone_select.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-        form_layout.addWidget(self.drone_select, 0, 1)
-
-        # Altitude Entry
-        form_layout.addWidget(QLabel("Enter Drone Altitude (m):"), 1, 0)
-        self.altitude_input = QLineEdit('40')
-        self.altitude_input.setValidator(QDoubleValidator(0, 999, 2))
-        self.altitude_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        
-        form_layout.addWidget(self.altitude_input, 1, 1)
-
-        # Flight Location
-        form_layout.addWidget(QLabel("Enter Flight Location:"), 2, 0)
-        last_flight_location = self.settings_obj.last_flight_location
-        self.flight_location_input = QLineEdit(last_flight_location) 
-        self.flight_location_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        
-        form_layout.addWidget(self.flight_location_input, 2, 1)
-
-        layout.addSpacing(8)
-        layout.addLayout(form_layout)
-        layout.addSpacing(8)
-
-        # Process Videos: the screen's main action, so it is the default, accented button.
-        self.process_button = QPushButton("Process Videos")
-        self.process_button.setObjectName("primaryAction")
-        self.process_button.setStyleSheet(PRIMARY_BUTTON)
-        self.process_button.setDefault(True)
-        self.process_button.setMinimumHeight(36)
-        self.process_button.clicked.connect(self.toggle_processing)
-        self.process_button.setEnabled(False)  # Initially disabled
-        layout.addWidget(self.process_button)
 
     def toggle_processing(self):
-        if not self.flight_location_input.text():
+        if not self.home_page.flight_location_input.text():
             QMessageBox.warning(self, "Failed to Start Processing", "Please enter the flight location for the selected videos")
             return
-        if not self.altitude_input.text():
+        if not self.home_page.altitude_input.text():
             QMessageBox.warning(self, "Failed to Start Processing", "Please enter the flight altitude for the selected videos")
             return
-        if self.drone_select.currentData(Qt.ItemDataRole.UserRole) == ADD_DRONE_SENTINEL:
+        if self.home_page.drone_select.currentData(Qt.ItemDataRole.UserRole) == ADD_DRONE_SENTINEL:
             QMessageBox.warning(self, "Failed to Start Processing", "Please select a drone model for the selected videos")
             return
         if not self.is_processing:
@@ -1706,8 +1540,8 @@ class MainWindow(QMainWindow):
                 # Background model load (or weight download) hasn't finished; auto-start
                 # once it does. Restart the loader if an earlier attempt failed.
                 self._pending_start = True
-                self.process_button.setEnabled(False)
-                self.process_button.setText(self.statusBar().currentMessage()
+                self.home_page.process_button.setEnabled(False)
+                self.home_page.process_button.setText(self.statusBar().currentMessage()
                                             if self._model_loading and self.statusBar().currentMessage()
                                             else "Loading model…")
                 self._start_model_loading()
@@ -1805,21 +1639,6 @@ class MainWindow(QMainWindow):
         # Disable Homescreen Buttons While Processing
         self.progress_display_dialog = dlg
         self.progress_display_dialog.show()
-        
-    def get_valid_resolutions_for_drone(self, drone_name):
-        value = self.settings_obj.stored(Key.DRONE_SETTINGS)
-        if not value:
-            return []
-
-        try:
-            drone_data = json.loads(value)
-            if drone_name in drone_data and "Resolution" in drone_data[drone_name]:
-                return [parse_resolution_key(res) for res in drone_data[drone_name]["Resolution"].keys()]
-        except Exception as e:
-            logger.error(f"Error loading drone resolutions: {e}")
-            return []
-        
-        return []
 
     def start_processing(self):
         self.is_processing = True
@@ -1829,13 +1648,9 @@ class MainWindow(QMainWindow):
         self._seg_latest = None
         self.failed_videos = []
         self._cancel_requested = False
-        self.remove_all_button.setEnabled(False)
-        self.video_list.setEnabled(False)
-        self.select_videos_button.setEnabled(False)
-        self.drone_select.setEnabled(False)
-        self.altitude_input.setEnabled(False)
-        self.flight_location_input.setEnabled(False)
-        self.process_button.setEnabled(False)
+        self.home_page.remove_all_button.setEnabled(False)
+        self.home_page.set_inputs_enabled(False)
+        self.home_page.process_button.setEnabled(False)
 
         self.create_progress_dialog()
 
@@ -1846,15 +1661,15 @@ class MainWindow(QMainWindow):
         self.total_videos = len(self.video_queue)
         
         # Reset any prefixed emojis
-        for i in range(self.video_list.rowCount()): 
-            item = self.video_list.item(i, 0)
+        for i in range(self.home_page.video_list.rowCount()): 
+            item = self.home_page.video_list.item(i, 0)
             item.setText(item.text().replace('🔎 ', '').replace('✅ ', ''))
 
         # Save last flight location and last selected drone model
-        self.settings_obj.last_flight_location = self.flight_location_input.text()
-        self.settings_obj.last_drone_type = self.drone_select.currentText()
+        self.settings_obj.last_flight_location = self.home_page.flight_location_input.text()
+        self.settings_obj.last_drone_type = self.home_page.drone_select.currentText()
 
-        self.video_queue = [self.video_list.item(i, 0).data(Qt.ItemDataRole.UserRole) for i in range(self.video_list.rowCount())]
+        self.video_queue = self.home_page.queued_video_paths()
         self.current_video_index = 0
         self.total_videos = len(self.video_queue)
         self.processed_videos = 0
@@ -1868,7 +1683,7 @@ class MainWindow(QMainWindow):
         
         # Validate resolution before processing
         if self.video_queue:
-            valid_resolutions = self.get_valid_resolutions_for_drone(self.drone_select.currentText())
+            valid_resolutions = self.home_page.get_valid_resolutions_for_drone(self.home_page.drone_select.currentText())
             open_errors = []
             resolution_mismatches = []
 
@@ -1900,7 +1715,7 @@ class MainWindow(QMainWindow):
                     "Resolution Mismatch",
                     f"The following video(s) have resolutions not valid for the selected drone:\n\n"
                     f"{mismatch_lines}\n\n"
-                    f"Valid resolutions for '{self.drone_select.currentText()}':\n"
+                    f"Valid resolutions for '{self.home_page.drone_select.currentText()}':\n"
                     + "\n".join([f"{w}x{h}" for w, h in valid_resolutions]),
                 )
                 self.cancel_processing()
@@ -1920,8 +1735,8 @@ class MainWindow(QMainWindow):
 
         # Reset all video list items to remove any existing emojis
         failed_names = {name for name, _msg in self.failed_videos}
-        for i in range(self.video_list.rowCount()):
-            item = self.video_list.item(i, 0)
+        for i in range(self.home_page.video_list.rowCount()):
+            item = self.home_page.video_list.item(i, 0)
             clean_text = _strip_status_emoji(item.text())
             path = item.data(Qt.ItemDataRole.UserRole)
             if path == video_path:
@@ -1937,7 +1752,7 @@ class MainWindow(QMainWindow):
         self.cleanup_previous_processing()
         
         self.processing_thread = QThread()
-        self.processing_worker = VideoProcessingWorker(video_path, self.model, self.current_output_dir, drone_type=self.drone_select.currentText(), altitude=float(self.altitude_input.text()), flight_location=self.flight_location_input.text())
+        self.processing_worker = VideoProcessingWorker(video_path, self.model, self.current_output_dir, drone_type=self.home_page.drone_select.currentText(), altitude=float(self.home_page.altitude_input.text()), flight_location=self.home_page.flight_location_input.text())
         self.processing_worker.moveToThread(self.processing_thread)
 
         self.connect_worker_signals()
@@ -2043,8 +1858,8 @@ class MainWindow(QMainWindow):
         self.set_progress_status(info.get('text') or "Finalizing")
 
     def update_video_list_emoji(self):
-        for i in range(self.video_list.rowCount()):
-            item = self.video_list.item(i, 0)
+        for i in range(self.home_page.video_list.rowCount()):
+            item = self.home_page.video_list.item(i, 0)
             if item.data(Qt.ItemDataRole.UserRole) == self.current_video:
                 item.setText(f"🔎 {_strip_status_emoji(item.text())}")
                 break
@@ -2127,8 +1942,8 @@ class MainWindow(QMainWindow):
             return
         logger.error(f"Video failed: {video_filename}: {message}")
         self.failed_videos.append((video_filename, message))
-        for i in range(self.video_list.rowCount()):
-            item = self.video_list.item(i, 0)
+        for i in range(self.home_page.video_list.rowCount()):
+            item = self.home_page.video_list.item(i, 0)
             if item.data(Qt.ItemDataRole.UserRole) == self.current_video:
                 item.setText(f"❌ {_strip_status_emoji(item.text())}")
                 break
@@ -2151,12 +1966,8 @@ class MainWindow(QMainWindow):
             self.cancel_processsing_button.setText("Cancel Processing")
 
         # Reset button states
-        self.video_list.setEnabled(True)
-        self.select_videos_button.setEnabled(True)
-        self.drone_select.setEnabled(True)
-        self.altitude_input.setEnabled(True)
-        self.flight_location_input.setEnabled(True)
-        self.update_remove_buttons()  # re-derives Remove All / Process from the list
+        self.home_page.set_inputs_enabled(True)
+        self.home_page.update_remove_buttons()  # re-derives Remove All / Process from the list
 
         self.progress_bar.hide()
         self.timer_label.hide()
@@ -2166,8 +1977,8 @@ class MainWindow(QMainWindow):
         self.set_progress_status("")
 
         # Reset video list items to clean state (no emojis)
-        for i in range(self.video_list.rowCount()):
-            item = self.video_list.item(i, 0)
+        for i in range(self.home_page.video_list.rowCount()):
+            item = self.home_page.video_list.item(i, 0)
             item.setText(_strip_status_emoji(item.text()))
 
         finished = len(self.tracks)
@@ -2209,74 +2020,6 @@ class MainWindow(QMainWindow):
             self, "Processing Stopped",
             f"Kept the results of {finished} finished video(s) in:\n{out_dir}\n\n"
             "Open them from Review → Previous Experiments.")
-
-    def update_remove_buttons(self):
-        has_any_items = self.video_list.rowCount() > 0
-        # "Remove All Videos" is meaningless with an empty list, so hide it outright
-        # rather than leaving a disabled button sitting there.
-        self.remove_all_button.setVisible(has_any_items)
-        self.remove_all_button.setEnabled(has_any_items and not self.is_processing)
-        self.process_button.setEnabled(has_any_items and not self.is_processing)
-
-    def select_videos(self):
-        file_dialog = QFileDialog()
-        video_files, _ = file_dialog.getOpenFileNames(self, "Select Video Files", "", "Video Files (*.mp4 *.avi *.mov)")
-        self.add_video_paths(video_files)
-
-    def add_video_paths(self, video_files):
-        """Add one or more video file paths to the queue table, skipping duplicates.
-
-        Shared by the QFileDialog flow (`select_videos`) and any programmatic caller
-        (e.g. the headless automation harness), so injecting videos never has to poke
-        at the QTableWidget internals directly.
-        """
-        # Get the current list of file paths in the table
-        current_files = set()
-        for row in range(self.video_list.rowCount()):
-            item = self.video_list.item(row, 0)
-            if item:
-                current_files.add(item.data(Qt.ItemDataRole.UserRole))
-
-        for file_path in video_files:
-            if file_path not in current_files:
-                file_name = os.path.basename(file_path)
-                row_position = self.video_list.rowCount()
-                self.video_list.insertRow(row_position)
-
-                # First column: filename
-                item = QTableWidgetItem(file_name)
-                item.setData(Qt.ItemDataRole.UserRole, file_path)
-                self.video_list.setItem(row_position, 0, item)
-                # Stretch the video column to fill available space
-                self.video_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-                self.video_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-                # Second column: delete button
-                delete_btn = QPushButton("")
-                # x-lg.svg is fill="currentColor", which QSvgRenderer resolves to black — tint it
-                # so the glyph stays visible in dark mode.
-                delete_btn.setIcon(colored_svg_icon(resource_path("assets/images/x-lg.svg"), theme_icon_color()))
-                delete_btn.setStyleSheet(FLAT_ICON_BUTTON)
-                def delete_row():
-                    button = self.sender()
-                    if not button:
-                        return
-                    # Find the row by identity rather than indexAt(button.pos()): the
-                    # cell-widget position can resolve to a neighbouring row.
-                    for row in range(self.video_list.rowCount()):
-                        if self.video_list.cellWidget(row, 1) is button:
-                            self.video_list.removeRow(row)
-                            break
-                    self.update_remove_buttons()
-
-                delete_btn.clicked.connect(delete_row)
-                self.video_list.setCellWidget(row_position, 1, delete_btn)
-        self.update_remove_buttons()
-
-    def remove_all_videos(self):
-        self.video_list.clear()
-        self.video_list.setRowCount(0)
-        # self.video_list.setHorizontalHeaderLabels(["Video",  ""])
-        self.update_remove_buttons()
 
     def update_progress(self, value):
         # Adjust progress calculation to account for post-processing
@@ -2451,7 +2194,7 @@ class MainWindow(QMainWindow):
         release_sam_model()
         self.is_processing = False
         self.timer.stop()
-        self.process_button.setEnabled(True)  # Re-enable the process button
+        self.home_page.process_button.setEnabled(True)  # Re-enable the process button
         
         # Calculate total time using the standalone function
         time_str = format_time(self.elapsed_time)
@@ -3554,10 +3297,10 @@ class MainWindow(QMainWindow):
             exp_drone, initial_altitude = self._current_experiment_drone_altitude()
             initial_drone = exp_drone or (self.settings_obj.last_drone_type or None)
         else:
-            initial_drone = (self.drone_select.currentText()
+            initial_drone = (self.home_page.drone_select.currentText()
                              or self.settings_obj.last_drone_type or None)
             try:
-                initial_altitude = float(self.altitude_input.text())
+                initial_altitude = float(self.home_page.altitude_input.text())
             except (TypeError, ValueError):
                 initial_altitude = None
 
@@ -4221,7 +3964,7 @@ class MainWindow(QMainWindow):
         
         # Reset processing state
         self.is_processing = False
-        self.process_button.setText("Process Videos")
+        self.home_page.process_button.setText("Process Videos")
         
         # Reset progress indicators
         self.timer.stop()
@@ -4231,9 +3974,7 @@ class MainWindow(QMainWindow):
         self.frame_player.clear_frame()
 
         # Clear video list and reset buttons
-        self.video_list.clear()
-        # self.video_list.setHorizontalHeaderLabels(["Video",  ""])
-        self.video_list.setRowCount(0)
+        self.home_page.clear_queue()
 
         self.video_queue = []
         self.current_video_index = 0
@@ -4245,12 +3986,8 @@ class MainWindow(QMainWindow):
         self.current_detection_index = 0
         
         # Reset button states
-        self.video_list.setEnabled(True)
-        self.select_videos_button.setEnabled(True)
-        self.drone_select.setEnabled(True)
-        self.altitude_input.setEnabled(True)
-        self.flight_location_input.setEnabled(True)
-        self.update_remove_buttons()  # list is now empty: hides Remove All, disables Process
+        self.home_page.set_inputs_enabled(True)
+        self.home_page.update_remove_buttons()  # list is now empty: hides Remove All, disables Process
 
         self.confirming_detections = False
         self.reviewing_history = False
@@ -4349,10 +4086,6 @@ class MainWindow(QMainWindow):
         if self.processing_thread:
             retire_thread(self.processing_thread, self.processing_worker, delete=False)
         event.accept()
-
-    def update_video_order(self):
-        # Update the internal order of videos after drag and drop
-        self.video_queue = [self.video_list.item(i, 0).data(Qt.ItemDataRole.UserRole) for i in range(self.video_list.rowCount())]
 
     def export_results(self):
         """Persist the reviewer's queued label/deletion changes back to the per-video CSVs.
