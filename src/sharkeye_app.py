@@ -62,6 +62,9 @@ from PyQt6.QtWidgets import QProgressDialog
 from PyQt6.QtCore import QThread, pyqtSignal
 import shutil
 import tempfile
+import threading
+import hashlib
+import random
 import io
 import time
 import imageio
@@ -948,36 +951,12 @@ class HistoricalExperimentsPage(QWidget):
     
     def on_upload(self):
         checked = self.find_checked_boxes()
-        api_url = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
         logger.info(f"[upload] Manual upload requested for {len(checked)} selected experiment(s)")
-        for experiment_dir in checked:
-            zip_name = f'{Path(experiment_dir).name}.zip'
-            logger.info(f"[upload] Zipping experiment '{experiment_dir}' -> {zip_name}")
-            try:
-                # Bake the reviewer's corrected labels into the YOLO class column first.
-                refresh_yolo_labels_from_csv(experiment_dir)
-                buffer = io.BytesIO()
-                with zipfile.ZipFile(buffer, 'w') as zipf:
-                    # 'shark_frames' = every sampled frame per shark + YOLO labels; images
-                    # are downscaled to <=1080p to keep the upload under the size limit.
-                    file_count = add_experiment_to_zip(zipf, experiment_dir)
-
-                zip_size = buffer.tell()
-                buffer.seek(0)
-                logger.info(f"[upload] {zip_name}: {file_count} file(s), {zip_size / 1024:.1f} KB; "
-                      f"POST -> {api_url}")
-                files = {'file': (zip_name, buffer, 'application/zip')}
-                response = requests.post(api_url, files=files)
-                response.raise_for_status()
-                logger.info(f"[upload] {zip_name}: SUCCESS (HTTP {response.status_code})")
-                upload_status, message = "Upload Finished", "Folder uploaded successfully"
-            except requests.RequestException as e:
-                logger.error(f"[upload] {zip_name}: FAILED (request error): {e}")
-                upload_status, message = "Upload Error", "Failed to Upload folder to cloud storage: {}".format(str(e))
-            except Exception as e:
-                logger.error(f"[upload] {zip_name}: FAILED (unexpected error): {e}")
-                upload_status, message = "Upload Error", "An unexpected error occurred: {}".format(str(e))
-            QMessageBox.information(self, upload_status, message)
+        if not checked:
+            QMessageBox.information(self, "No Selection", "Please select at least one experiment to upload.")
+            return
+        # Runs on a background thread with timeout + retry; the GUI stays responsive.
+        start_background_upload(self, sorted(checked))
 
 
     def populate_experiment_table(self):
@@ -1600,7 +1579,7 @@ class CloudUploadPage(HistoricalExperimentsPage):
             self,
             "Enable Automatic Cloud Upload",
             "When enabled, experiments are automatically shared with the development team after you "
-            "save label changes in review mode.\n\nEnable automatic cloud upload when saving?",
+            "confirm detections or save label changes in review mode.\n\nEnable automatic cloud upload when saving?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -2680,6 +2659,7 @@ class MainWindow(QMainWindow):
         # Check for a newer build once the window is up (skipped if the user opted out).
         self.version_check_thread = None
         QTimer.singleShot(0, self.check_for_update)
+        QTimer.singleShot(2000, self._offer_pending_upload_retry)
 
         # Silently refresh help docs from the cloud when a newer version is available.
         self.docs_sync_thread = None
@@ -2810,7 +2790,7 @@ class MainWindow(QMainWindow):
         self._worker_active = False  # a worker is mid-video and will emit exactly one result signal
         self._cancel_requested = False  # cooperative cancel in progress ("Stopping…")
         self._cancel_keep_finished = False
-        self.api_url = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
+        self.api_url = UPLOAD_API_URL
         self.progress_dialog = None
         self.confidence_threshold = .4 
         self.cleanup_trees = False
@@ -5794,6 +5774,17 @@ class MainWindow(QMainWindow):
             self.confirm_cancel_processing()
             return
 
+        if _ACTIVE_UPLOAD_JOBS:
+            reply = QMessageBox.question(
+                self, "Upload in Progress",
+                "A cloud upload is still running. Quit anyway?\n\n"
+                "It will be offered for retry the next time SharkEye starts.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         release_sam_model()
         # Clean up generated files and folders
         if self.cleanup_trees:
@@ -5907,13 +5898,8 @@ class MainWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.No:
                 return False
-            if not self.historical_label_changes:
-                QMessageBox.information(
-                    self,
-                    "Changes Saved",
-                    "All label changes were saved back to their CSV files."
-                )
-                return True
+            # No early return when nothing was edited: accepting every detection as
+            # correct is a confirmation too, and must still reach the saved/upload step.
         elif not self.historical_label_changes:
             if allow_no_changes:
                 return True
@@ -5940,6 +5926,8 @@ class MainWindow(QMainWindow):
             if new_label == "Delete":
                 self.delete_track(experiment, csv_name, track_id)
                 del self.historical_label_changes[key]
+                # A deletion changes the CSV too, so it must reach the auto-upload.
+                experiments_with_changes.add(Path(get_results_dir()) / experiment)
                 continue
             try:
                 exp_dir = Path(get_results_dir()) / experiment / "detection_results"
@@ -5969,67 +5957,13 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 failures.append(f"{csv_name} (Track {track_id}): {e}")
         
-        if str(self.settings_obj.value("enable_auto_upload").lower()) == "true":
-            exps = list(experiments_with_changes)
+        # Auto-upload after "Save Changes". After "Confirm Detections" the upload is
+        # handled by the "Saved to …" step below, whether or not anything was edited.
+        if not confirm_always and self._auto_upload_enabled():
+            exps = sorted(experiments_with_changes)
             logger.info(f"[upload] Auto-upload enabled; {len(exps)} experiment(s) with changes to upload")
             if exps:
-                dlg = QDialog(self)
-                dlg.setWindowTitle("Upload in Progress")
-                dlg.setModal(False)
-
-                layout = QVBoxLayout()
-                layout.addWidget(QLabel(f"Uploading {len(exps)} experiment{'s' * (len(exps) > 1)}"))
-                dlg.setLayout(layout)
-                dlg.show()
-
-                # Run each upload on its own background QThread so the GUI stays
-                # responsive, then wait for all of them via a local event loop
-                # (which keeps the event loop pumping, unlike thread.wait()).
-                errors = {}
-                threads = []
-                loop = QEventLoop()
-                remaining = len(exps)
-
-                def _on_upload_done(success, message, exp):
-                    nonlocal remaining
-                    if not success:
-                        errors[exp] = message
-                    remaining -= 1
-                    logger.info(f"[upload] Finished '{Path(exp).name}': "
-                          f"{'OK' if success else 'ERROR - ' + message}; {remaining} remaining")
-                    if remaining == 0:
-                        loop.quit()
-
-                for exp in exps:
-                    thread = UploadThread(api_url=self.api_url, experiment_dir=exp)
-                    thread.upload_finished.connect(
-                        lambda success, message, exp=exp: _on_upload_done(success, message, exp))
-                    threads.append(thread)
-
-                for thread in threads:
-                    thread.start()
-
-                loop.exec()
-
-                for thread in threads:
-                    thread.wait()
-
-                logger.info(f"[upload] Auto-upload batch complete: "
-                      f"{len(exps) - len(errors)} succeeded, {len(errors)} failed")
-
-                dlg.hide()
-                result_box = QMessageBox(self)
-                result_box.setStandardButtons(QMessageBox.StandardButton.Ok)
-                if not errors:
-                    result_box.setWindowTitle("Upload Complete")
-                    result_box.setText(f"Successfully uploaded {len(exps)} experiment{'s' * (len(exps) > 1)}")
-                else:
-                    result_box.setWindowTitle("Upload Error")
-                    message = "Error uploading the following:\n"
-                    for exp, err in errors.items():
-                        message += f"{exp}: {err}\n"
-                    result_box.setText(message)
-                result_box.exec()
+                start_background_upload(self, exps, api_url=self.api_url, skip_if_unchanged=True)
 
         # Feedback
         if failures and updated_files:
@@ -6050,12 +5984,8 @@ class MainWindow(QMainWindow):
             return False
 
         if confirm_always:
-            QMessageBox.information(
-                self,
-                "Changes Saved",
-                "All label changes were saved back to their CSV files."
-            )
             self.update_detection_list()
+            self._show_saved_and_upload_step(experiments_with_changes)
         elif not allow_no_changes:
             QMessageBox.information(
                 self,
@@ -6069,6 +5999,66 @@ class MainWindow(QMainWindow):
         return True
     def auto_upload_experiments(self):
         pass
+
+    def _auto_upload_enabled(self):
+        return str(self.settings_obj.value("enable_auto_upload", "false")).lower() == "true"
+
+    def _show_saved_and_upload_step(self, changed_experiments=()):
+        """After Confirm Detections: say where results were saved, and offer upload
+        (or start it, when auto-upload is on)."""
+        out = getattr(self, "current_output_dir", None)
+        exp_dir = Path(out) if out and os.path.isdir(out) else None
+        targets = {str(e) for e in changed_experiments}
+        if exp_dir is not None:
+            targets.add(str(exp_dir))
+        shown = exp_dir if exp_dir is not None else Path(get_results_dir())
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Results Saved")
+        text = f"Your reviewed results are saved on this computer in:\n{shown}"
+        upload_btn = None
+        if self._auto_upload_enabled() and targets:
+            start_background_upload(self, sorted(targets), api_url=self.api_url, skip_if_unchanged=True)
+            text += "\n\nAutomatic cloud upload is on: uploading to the SharkEye team in the background."
+        elif targets:
+            text += ("\n\nUpload to cloud shares these results (frames, labels, measurements) with "
+                     "the SharkEye development team to improve the model.")
+            upload_btn = box.addButton("Upload to cloud", QMessageBox.ButtonRole.ActionRole)
+        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.setText(text)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is open_btn:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(shown))):
+                QMessageBox.warning(self, "Open Folder",
+                                    f"Could not open the folder automatically. Results are saved in:\n\n{shown}")
+        elif upload_btn is not None and clicked is upload_btn:
+            start_background_upload(self, sorted(targets), api_url=self.api_url)
+
+    def _offer_pending_upload_retry(self):
+        """Offer to retry uploads that failed or were cut off (e.g. the app closed)."""
+        if _ACTIVE_UPLOAD_JOBS:
+            return
+        pending = pending_upload_experiments()
+        if not pending:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Unfinished Uploads")
+        box.setText(f"{len(pending)} experiment upload(s) did not finish last time:\n"
+                    + "\n".join(Path(p).name for p in pending[:10])
+                    + ("\n…" if len(pending) > 10 else "")
+                    + "\n\nRetry now?")
+        retry_btn = box.addButton("Retry now", QMessageBox.ButtonRole.AcceptRole)
+        forget_btn = box.addButton("Don't upload", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is retry_btn:
+            start_background_upload(self, pending, api_url=self.api_url)
+        elif clicked is forget_btn:
+            for p in pending:
+                write_upload_state(p, status="abandoned")
         
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -6183,68 +6173,259 @@ def add_experiment_to_zip(zipf, experiment_dir, folders=UPLOAD_FOLDERS):
     return count
 
 
-class UploadThread(QThread):
-    progress_updated = pyqtSignal(int)
-    upload_finished = pyqtSignal(bool, str)
+UPLOAD_API_URL = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
+# Small per-experiment record of upload attempts, so a dropped or interrupted upload
+# can be retried (offered at the next launch) and an unchanged experiment is not
+# re-sent by auto-upload. Lives in the experiment folder; never uploaded itself.
+UPLOAD_STATE_FILE = "upload_state.json"
+UPLOAD_TIMEOUT_S = (15, 600)  # (connect, read) seconds for one POST
+UPLOAD_MAX_ATTEMPTS = 4
+UPLOAD_BACKOFF_BASE_S = 2.0  # 2s, 4s, 8s (+ up to 1s jitter) between attempts
 
-    def __init__(self, api_url, experiment_dir):
+# Upload jobs still running; holds references so they outlive the dialog that
+# started them, and lets closeEvent warn before quitting mid-upload.
+_ACTIVE_UPLOAD_JOBS = set()
+
+
+def _utc_now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read_upload_state(experiment_dir):
+    try:
+        with open(os.path.join(experiment_dir, UPLOAD_STATE_FILE), "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_upload_state(experiment_dir, **fields):
+    """Merge `fields` into the experiment's upload_state.json (atomic replace)."""
+    state = read_upload_state(experiment_dir)
+    state.update(fields)
+    path = os.path.join(experiment_dir, UPLOAD_STATE_FILE)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning(f"[upload] could not write {path}: {e}")
+    return state
+
+
+def experiment_fingerprint(experiment_dir, folders=UPLOAD_FOLDERS):
+    """sha256 over the relative path and content of every file that gets uploaded."""
+    h = hashlib.sha256()
+    for folder in folders:
+        folder_path = os.path.join(experiment_dir, folder)
+        if not os.path.isdir(folder_path):
+            continue
+        for root, dirs, files in os.walk(folder_path):
+            dirs.sort()
+            for name in sorted(files):
+                file_path = os.path.join(root, name)
+                h.update(os.path.relpath(file_path, experiment_dir).encode("utf-8", "replace"))
+                h.update(b"\0")
+                try:
+                    with open(file_path, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                except OSError:
+                    h.update(b"<unreadable>")
+                h.update(b"\0")
+    return h.hexdigest()
+
+
+def pending_upload_experiments():
+    """Experiments whose last requested upload did not complete."""
+    pending = []
+    root = get_results_dir()
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return pending
+    for name in names:
+        exp = os.path.join(root, name)
+        if os.path.isfile(os.path.join(exp, UPLOAD_STATE_FILE)):
+            if read_upload_state(exp).get("status") in ("uploading", "failed"):
+                pending.append(exp)
+    return pending
+
+
+def upload_experiment(api_url, experiment_dir, status_cb=None, skip_if_unchanged=False,
+                      sleep=time.sleep):
+    """Zip one experiment to a temp file and POST it, with a timeout and retries.
+
+    Retries connection errors, timeouts, 408/429 and 5xx with exponential backoff;
+    other 4xx fail at once. Records every outcome in upload_state.json.
+    Returns (success, message).
+    NOTE: still one request per experiment to the Cloud Function, so its request-size
+    limit applies. Chunked/resumable uploads need signed GCS resumable-upload URLs
+    from the backend (follow-up)."""
+    experiment_dir = str(experiment_dir)
+    name = Path(experiment_dir).name
+    zip_name = f"{name}.zip"
+
+    def status(msg):
+        logger.info(f"[upload] {msg}")
+        if status_cb:
+            status_cb(msg)
+
+    tmp_path = None
+    try:
+        status(f"Preparing {name}…")
+        # Bake the reviewer's corrected labels into the YOLO class column first.
+        refresh_yolo_labels_from_csv(experiment_dir)
+        fingerprint = experiment_fingerprint(experiment_dir)
+        prev = read_upload_state(experiment_dir)
+        if (skip_if_unchanged and prev.get("status") == "uploaded"
+                and prev.get("fingerprint") == fingerprint):
+            status(f"{name}: already uploaded, no changes since")
+            return True, "Already uploaded (no changes since the last upload)"
+        attempts_total = int(prev.get("attempts", 0) or 0)
+        write_upload_state(experiment_dir, status="uploading", fingerprint=fingerprint,
+                           requested_at=_utc_now_iso(), last_error="")
+
+        # Zip to a temp file rather than memory, so a retry re-sends without re-zipping.
+        fd, tmp_path = tempfile.mkstemp(prefix=f"sharkeye_{name}_", suffix=".zip")
+        with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(fh, "w") as zipf:
+            # 'shark_frames' = every sampled frame per shark + YOLO labels; images
+            # are downscaled to <=1080p to keep the upload under the size limit.
+            file_count = add_experiment_to_zip(zipf, experiment_dir)
+        zip_size = os.path.getsize(tmp_path)
+        logger.info(f"[upload] {zip_name}: {file_count} file(s), {zip_size / 1024:.1f} KB; POST -> {api_url}")
+
+        last_error = ""
+        attempt = 0
+        for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+            status(f"Uploading {name} ({zip_size / 1e6:.1f} MB), attempt {attempt}/{UPLOAD_MAX_ATTEMPTS}…")
+            attempts_total += 1
+            retryable = False
+            try:
+                with open(tmp_path, "rb") as fh:
+                    response = requests.post(api_url, files={"file": (zip_name, fh, "application/zip")},
+                                             timeout=UPLOAD_TIMEOUT_S)
+                if response.status_code < 400:
+                    logger.info(f"[upload] {zip_name}: SUCCESS (HTTP {response.status_code})")
+                    write_upload_state(experiment_dir, status="uploaded", uploaded_at=_utc_now_iso(),
+                                       attempts=attempts_total, last_error="", zip_bytes=zip_size)
+                    return True, "Folder uploaded successfully"
+                last_error = f"HTTP {response.status_code}"
+                if response.status_code == 413:
+                    last_error += " (experiment is larger than the upload endpoint accepts)"
+                retryable = response.status_code in (408, 429) or response.status_code >= 500
+            except (requests.ConnectionError, requests.Timeout) as e:
+                last_error = f"{type(e).__name__}: {e}"
+                retryable = True
+            except requests.RequestException as e:
+                last_error = f"{type(e).__name__}: {e}"
+            logger.error(f"[upload] {zip_name}: attempt {attempt} failed: {last_error}")
+            write_upload_state(experiment_dir, status="failed", attempts=attempts_total,
+                               last_attempt_at=_utc_now_iso(), last_error=last_error)
+            if not retryable or attempt == UPLOAD_MAX_ATTEMPTS:
+                break
+            delay = UPLOAD_BACKOFF_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 1)
+            status(f"{name}: {last_error}; retrying in {delay:.0f}s…")
+            sleep(delay)
+        return False, f"Upload failed after {attempt} attempt(s): {last_error}"
+    except Exception as e:
+        logger.exception(f"[upload] {zip_name}: FAILED (unexpected error)")
+        write_upload_state(experiment_dir, status="failed", last_attempt_at=_utc_now_iso(),
+                           last_error=str(e))
+        return False, f"An unexpected error occurred: {e}"
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+class UploadJob(QObject):
+    """Uploads experiments one after another on a background (daemon) thread.
+
+    A daemon thread rather than a QThread so quitting mid-upload cannot abort the
+    process ("QThread destroyed while running"); the state file marks it for retry.
+    Signals are queued to the GUI thread, so slots may touch widgets."""
+    status_changed = pyqtSignal(str)
+    upload_finished = pyqtSignal(dict)  # {experiment_dir: (success, message)}
+
+    def __init__(self, api_url, experiment_dirs, skip_if_unchanged=False):
         super().__init__()
         self.api_url = api_url
-        self.experiment_dir = experiment_dir
+        self.experiment_dirs = [str(e) for e in experiment_dirs]
+        self.skip_if_unchanged = skip_if_unchanged
 
-    def run(self):
-        zip_name = f'{Path(self.experiment_dir).name}.zip'
-        logger.info(f"[upload] Zipping experiment '{self.experiment_dir}' -> {zip_name}")
+    def start(self):
+        threading.Thread(target=self._run, name="sharkeye-upload", daemon=True).start()
+
+    def _run(self):
+        results = {}
+        for exp in self.experiment_dirs:
+            results[exp] = upload_experiment(self.api_url, exp, status_cb=self.status_changed.emit,
+                                             skip_if_unchanged=self.skip_if_unchanged)
+        ok = sum(1 for success, _ in results.values() if success)
+        logger.info(f"[upload] batch complete: {ok} succeeded, {len(results) - ok} failed")
+        self.upload_finished.emit(results)
+
+
+def start_background_upload(parent, experiment_dirs, api_url=UPLOAD_API_URL, skip_if_unchanged=False):
+    """Upload experiments off the GUI thread with a non-modal progress window, then
+    show one summary. Returns the UploadJob, or None if there was nothing to upload."""
+    experiment_dirs = [str(e) for e in experiment_dirs if e and os.path.isdir(str(e))]
+    if not experiment_dirs:
+        return None
+    n = len(experiment_dirs)
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Uploading to Cloud")
+    dlg.setModal(False)
+    layout = QVBoxLayout(dlg)
+    layout.addWidget(QLabel(f"Uploading {n} experiment{'s' * (n > 1)} in the background. "
+                            "You can keep working."))
+    status_label = QLabel("Starting…")
+    status_label.setWordWrap(True)
+    layout.addWidget(status_label)
+    hide_btn = QPushButton("Hide")
+    hide_btn.clicked.connect(dlg.hide)
+    layout.addWidget(hide_btn)
+    dlg.show()
+
+    job = UploadJob(api_url, experiment_dirs, skip_if_unchanged=skip_if_unchanged)
+    _ACTIVE_UPLOAD_JOBS.add(job)
+
+    def _on_status(msg):
         try:
-            # Bake the reviewer's corrected labels into the YOLO class column first.
-            refresh_yolo_labels_from_csv(self.experiment_dir)
-            buffer = io.BytesIO()
-            with zipfile.ZipFile(buffer, 'w') as zipf:
-                # 'shark_frames' carries every sampled frame of each shark (+ per-frame
-                # YOLO labels); add_experiment_to_zip downscales images to <=1080p so the
-                # full detection sequence fits under the upload size limit.
-                file_count = add_experiment_to_zip(zipf, self.experiment_dir)
+            status_label.setText(msg)
+        except RuntimeError:  # dialog's parent was closed; the upload carries on
+            pass
 
-            zip_size = buffer.tell()
-            buffer.seek(0)
-            logger.info(f"[upload] {zip_name}: {file_count} file(s), {zip_size / 1024:.1f} KB; "
-                  f"POST -> {self.api_url}")
-            files = {'file': (zip_name, buffer, 'application/zip')}
-            response = requests.post(self.api_url, files=files)
-            response.raise_for_status()
+    def _on_done(results):
+        _ACTIVE_UPLOAD_JOBS.discard(job)
+        try:
+            dlg.close()
+        except RuntimeError:
+            pass
+        failed = {exp: msg for exp, (ok, msg) in results.items() if not ok}
+        box = QMessageBox(QApplication.activeWindow())
+        if not failed:
+            box.setWindowTitle("Upload Complete")
+            box.setText(f"Uploaded {n} experiment{'s' * (n > 1)}.")
+        else:
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Upload Error")
+            box.setText(f"{len(failed)} of {n} upload(s) failed. They will be offered for retry "
+                        "the next time SharkEye starts, or upload them again from "
+                        "Settings → Cloud Features.\n\n"
+                        + "\n".join(f"{Path(exp).name}: {msg}" for exp, msg in failed.items()))
+        box.exec()
 
-            logger.info(f"[upload] {zip_name}: SUCCESS (HTTP {response.status_code})")
-            self.upload_finished.emit(True, "Folder uploaded successfully")
-        except requests.RequestException as e:
-            logger.error(f"[upload] {zip_name}: FAILED (request error): {e}")
-            self.upload_finished.emit(False, "Upload failed: {}".format(str(e)))
-        except Exception as e:
-            logger.error(f"[upload] {zip_name}: FAILED (unexpected error): {e}")
-            self.upload_finished.emit(False, "An unexpected error occurred: {}".format(str(e)))
+    job.status_changed.connect(_on_status)
+    job.upload_finished.connect(_on_done)
+    job.start()
+    return job
 
-    # def run(self):
-    #     try:
-    #         buffer = io.BytesIO()
-    #         with zipfile.ZipFile(buffer, 'w') as zipf:
-    #             for folder in ['bounding_boxes', 'detection_results', 'false_positives', 'frames', 'masks']:
-    #                 folder_path = os.path.join(self.experiment_dir, folder)
-    #                 if os.path.exists(folder_path):
-    #                     for root, _, files in os.walk(folder_path):
-    #                         for file in files:
-    #                             file_path = os.path.join(root, file)
-    #                             arcname = os.path.relpath(file_path, self.experiment_dir)
-    #                             zipf.write(file_path, arcname)
-
-    #         buffer.seek(0)
-    #         files = {'file': ('upload.zip', buffer, 'application/zip')}
-    #         response = requests.post(self.api_url, files=files)
-    #         response.raise_for_status()
-
-    #         self.upload_finished.emit(True, "Folder uploaded successfully")
-    #     except requests.RequestException as e:
-    #         self.upload_finished.emit(False, "Upload failed: {}".format(str(e)))
-    #     except Exception as e:
-    #         self.upload_finished.emit(False, "An unexpected error occurred: {}".format(str(e)))
 
 class VersionCheckThread(QThread):
     """Ask the Cloud Function whether the running build is the latest for its OS.

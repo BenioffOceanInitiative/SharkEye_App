@@ -57,7 +57,7 @@ Video → YOLO detection (per frame) → `CustomTracker` → post-processing (se
 The app is single-window but heavily threaded — three distinct Qt concurrency mechanisms:
 - **`VideoProcessingWorker(QObject)`** runs YOLO inference + tracking on a `QThread` (moved via `moveToThread`), communicating back to `MainWindow` via `pyqtSignal`s wired in `connect_worker_signals`. Videos are processed one at a time from `video_queue` (`process_next_video`).
 - **`PostProcessJob(QRunnable)`** runs on `self.postproc_pool` (a `QThreadPool`) so per-video export (GIF/MP4 clip encoding, training-frame export) happens in the background while the *next* video's inference already begins. Dispatched via `dispatch_postproc_job`.
-- **`UploadThread(QThread)`** handles GCS uploads asynchronously; results come back via the `upload_finished` signal.
+- **`UploadJob(QObject)`** (started via `start_background_upload`) uploads experiments on a daemon Python thread (so quitting mid-upload can't abort the process); results come back via the queued `upload_finished` signal. `upload_experiment` POSTs with a timeout and exponential-backoff retry and records each outcome in the experiment's `upload_state.json`; unfinished uploads are offered for retry at launch.
 
 When editing the processing flow, respect the signal boundaries — never touch Qt widgets from a worker thread; emit a signal and update UI in the `MainWindow` slot.
 
