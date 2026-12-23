@@ -401,13 +401,21 @@ class CustomTracker:
         """Format timestamp in MMSS format for filename"""
         return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%M%S")
 
-    def save_best_frames(self, output_dir, video_path):
-        """Save best frames for each significant track"""
+    def save_best_frames(self, output_dir, video_path, should_stop=None):
+        """Save best frames for each significant track.
+
+        ``should_stop`` is an optional no-arg callable checked before each track, so
+        a GUI cancel can stop between SAM segmentations instead of killing the thread.
+        Returns False if it stopped early, True otherwise.
+        """
         video_name = os.path.splitext(os.path.basename(video_path))[0]
         
         images_saved = 0
         
         for track_id, track in self.tracks.items():
+            if should_stop is not None and should_stop():
+                logger.info("save_best_frames: stop requested, skipping remaining tracks")
+                return False
             if not self.is_significant_track(track):
                 continue
 
@@ -505,6 +513,7 @@ class CustomTracker:
             images_saved += 1
 
         logger.info(f"[segmentation] saved {images_saved} track image(s)")
+        return True
 
     def reset(self):
         """Reset tracker state"""

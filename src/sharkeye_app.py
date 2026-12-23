@@ -1965,9 +1965,43 @@ class PostProcessJob(QRunnable):
         logger.info(f"[timing] {self.video_name}: (background) export={t_export:.2f}s clip={t_clip:.2f}s")
 
 
+def _strip_status_emoji(text):
+    """Remove the 🔎/✅/❌ status prefix from a video-list item's text."""
+    for prefix in ('🔎 ', '✅ ', '❌ '):
+        text = text.replace(prefix, '')
+    return text
+
+
+def _remove_partial_video_outputs(out_dir, video_filename):
+    """Delete the per-track files a cancelled video wrote before it stopped (images
+    from segmentation), so a kept run holds only complete videos. Matches only
+    `<stem>[.<ext>]_<trackID>[.<ext>]` names so other videos are never touched."""
+    stem = os.path.splitext(video_filename)[0]
+    pattern = re.compile(rf"^{re.escape(stem)}(\.[A-Za-z0-9]+)?_\d+(\.[A-Za-z0-9]+)?$")
+    for sub in ("frames", "bounding_boxes", "masks", "tracking_gifs", "shark_frames"):
+        folder = os.path.join(out_dir, sub)
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            if not pattern.match(name):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+            except OSError as e:
+                logger.warning(f"Could not remove partial output {path}: {e}")
+
+
 class VideoProcessingWorker(QObject):
     progress_update = pyqtSignal(int)
     processing_complete = pyqtSignal(dict, str)
+    # (video_filename, error message): the video crashed. Never reported as "0 sharks".
+    processing_failed = pyqtSignal(str, str)
+    # (video_filename): stopped by a cooperative cancel before results were saved.
+    processing_cancelled = pyqtSignal(str)
     frame_processed = pyqtSignal(QImage)  # owned image — do not queue raw ndarray across threads
     progress_status_changed = pyqtSignal(str)  # current process summary for MainWindow.progress_status
     postproc_ready = pyqtSignal(dict, str, str)  # (payload, output_dir, video_name) for async export + clip encoding
@@ -2007,10 +2041,16 @@ class VideoProcessingWorker(QObject):
             logger.exception("Inference worker crashed on %s",
                              os.path.basename(self.video_path))
             # Don't re-raise: an uncaught worker exception can abort the frozen
-            # Qt process (BEX64 / 0xc0000409). Let the UI tear down cleanly.
+            # Qt process (BEX64 / 0xc0000409). Report a failure (not an empty success,
+            # which the UI would show as "Sharks detected: 0") and let the UI move on.
             try:
                 self.progress_status_changed.emit("")
-                self.processing_complete.emit({}, os.path.basename(self.video_path))
+                name = os.path.basename(self.video_path)
+                if QThread.currentThread().isInterruptionRequested():
+                    self.processing_cancelled.emit(name)
+                else:
+                    exc = sys.exc_info()[1]
+                    self.processing_failed.emit(name, f"{type(exc).__name__}: {exc}")
             except Exception:
                 pass
 
@@ -2173,8 +2213,17 @@ class VideoProcessingWorker(QObject):
             # Only save results if not interrupted
             self.progress_status_changed.emit("Running Segmentation")
             seg_start = time.perf_counter()
-            custom_tracker.save_best_frames(self.output_dir, self.video_path)
+            # Cooperative stop: a cancel during SAM stops between tracks instead of
+            # the GUI having to terminate() the thread mid-torch call.
+            finished_seg = custom_tracker.save_best_frames(
+                self.output_dir, self.video_path,
+                should_stop=QThread.currentThread().isInterruptionRequested)
             seg_time = time.perf_counter() - seg_start
+            if finished_seg is False or QThread.currentThread().isInterruptionRequested():
+                _log("interrupted during segmentation")
+                self.progress_status_changed.emit("")
+                self.processing_cancelled.emit(os.path.basename(self.video_path))
+                return
 
             self.progress_status_changed.emit("Saving detection results")
             csv_start = time.perf_counter()
@@ -2296,7 +2345,7 @@ class VideoProcessingWorker(QObject):
         else:
             _log("interrupted before save")
             self.progress_status_changed.emit("")
-            self.processing_complete.emit({}, os.path.basename(self.video_path))
+            self.processing_cancelled.emit(os.path.basename(self.video_path))
 
     def _extract_postproc_payload(self, tracks):
         """Move frame buffers out of `tracks` into a standalone payload for async
@@ -2757,6 +2806,10 @@ class MainWindow(QMainWindow):
         self.postproc_pool.setMaxThreadCount(1)
         self._awaiting_first_frame = False
         self.batch_timings = []  # per-video phase timings for the batch summary
+        self.failed_videos = []  # [(video_filename, message)] for videos whose worker crashed
+        self._worker_active = False  # a worker is mid-video and will emit exactly one result signal
+        self._cancel_requested = False  # cooperative cancel in progress ("Stopping…")
+        self._cancel_keep_finished = False
         self.api_url = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
         self.progress_dialog = None
         self.confidence_threshold = .4 
@@ -3300,6 +3353,8 @@ class MainWindow(QMainWindow):
     def start_processing(self):
         self.is_processing = True
         self.batch_timings = []
+        self.failed_videos = []
+        self._cancel_requested = False
         self.remove_all_button.setEnabled(False)
         self.video_list.setEnabled(False)
         self.select_videos_button.setEnabled(False)
@@ -3389,13 +3444,18 @@ class MainWindow(QMainWindow):
         logger.info(f"[{self.current_video_index + 1}/{self.total_videos}] Processing {os.path.basename(video_path)}")
 
         # Reset all video list items to remove any existing emojis
+        failed_names = {name for name, _msg in self.failed_videos}
         for i in range(self.video_list.rowCount()):
             item = self.video_list.item(i, 0)
-            clean_text = item.text().replace('🔎 ', '').replace('✅ ', '')
-            if item.data(Qt.ItemDataRole.UserRole) == video_path:
+            clean_text = _strip_status_emoji(item.text())
+            path = item.data(Qt.ItemDataRole.UserRole)
+            if path == video_path:
                 item.setText(f"🔎 {clean_text}")  # Current video gets magnifying glass
-            elif item.data(Qt.ItemDataRole.UserRole) in [self.video_queue[j] for j in range(self.current_video_index)]:
-                item.setText(f"✅ {clean_text}")  # Completed videos get checkmark
+            elif path in [self.video_queue[j] for j in range(self.current_video_index)]:
+                if os.path.basename(path) in failed_names:
+                    item.setText(f"❌ {clean_text}")  # Crashed videos get a cross, not a checkmark
+                else:
+                    item.setText(f"✅ {clean_text}")  # Completed videos get checkmark
             else:
                 item.setText(clean_text)  # Pending videos have no emoji
         
@@ -3407,6 +3467,7 @@ class MainWindow(QMainWindow):
 
         self.connect_worker_signals()
         
+        self._worker_active = True
         self.processing_thread.start()
 
         self.update_video_list_emoji()
@@ -3438,6 +3499,8 @@ class MainWindow(QMainWindow):
         self.processing_worker.frame_processed.connect(self.update_frame_display, Qt.ConnectionType.QueuedConnection)
         self.processing_worker.progress_update.connect(self.update_progress, Qt.ConnectionType.QueuedConnection)
         self.processing_worker.processing_complete.connect(self.processing_complete, Qt.ConnectionType.QueuedConnection)
+        self.processing_worker.processing_failed.connect(self.on_video_failed, Qt.ConnectionType.QueuedConnection)
+        self.processing_worker.processing_cancelled.connect(self.on_video_cancelled, Qt.ConnectionType.QueuedConnection)
         self.processing_worker.progress_status_changed.connect(self.set_progress_status, Qt.ConnectionType.QueuedConnection)
         self.processing_worker.postproc_ready.connect(self.dispatch_postproc_job, Qt.ConnectionType.QueuedConnection)
         self.processing_worker.video_timing_ready.connect(self.record_video_timing, Qt.ConnectionType.QueuedConnection)
@@ -3460,7 +3523,7 @@ class MainWindow(QMainWindow):
         for i in range(self.video_list.rowCount()):
             item = self.video_list.item(i, 0)
             if item.data(Qt.ItemDataRole.UserRole) == self.current_video:
-                item.setText(f"🔎 {item.text().replace('🔎 ', '').replace('✅ ', '')}")
+                item.setText(f"🔎 {_strip_status_emoji(item.text())}")
                 break
 
     def prepare_frame_display(self):
@@ -3494,21 +3557,106 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self.process_next_video)
 
     def confirm_cancel_processing(self):
-        msg_box = QMessageBox()
+        if self._cancel_requested:
+            return  # already stopping; the result arrives via the worker's signal
+        finished = len(self.tracks)  # videos whose results (CSV, images) are already on disk
+        msg_box = QMessageBox(self)
         msg_box.setIcon(QMessageBox.Icon.NoIcon)
-        msg_box.setText("Are you sure you want to cancel?")
         msg_box.setWindowTitle("Confirm Cancellation")
+        if finished > 0:
+            msg_box.setText(
+                f"Stop processing?\n\n{finished} video(s) have already finished. "
+                "Keep their results, or discard the whole run?")
+            keep_btn = msg_box.addButton(f"Keep {finished} finished", QMessageBox.ButtonRole.AcceptRole)
+            discard_btn = msg_box.addButton("Discard all", QMessageBox.ButtonRole.DestructiveRole)
+            continue_btn = msg_box.addButton("Continue processing", QMessageBox.ButtonRole.RejectRole)
+            msg_box.setDefaultButton(continue_btn)
+            msg_box.exec()
+            clicked = msg_box.clickedButton()
+            if clicked is keep_btn:
+                self.cancel_processing(keep_finished=True)
+            elif clicked is discard_btn:
+                self.cancel_processing(keep_finished=False)
+            return
+
+        msg_box.setText("Are you sure you want to cancel?")
         msg_box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg_box.setDefaultButton(QMessageBox.StandardButton.No)
 
         if msg_box.exec() == QMessageBox.StandardButton.Yes:
             self.cancel_processing()
 
-    def cancel_processing(self):
+    def cancel_processing(self, keep_finished=False):
+        """Cooperative cancel. Never terminate()s the worker thread: killing a thread
+        inside torch/SAM can crash the app or corrupt state. The worker checks for
+        interruption every frame and between SAM tracks and then emits
+        processing_cancelled (or complete/failed if it was just finishing); the
+        teardown happens in _finish_cancel when that signal arrives."""
+        if self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self._cancel_keep_finished = keep_finished
+
+        if not (self._worker_active and self.processing_thread and self.processing_worker):
+            # Nothing running (e.g. cancelled before the first video started).
+            self._finish_cancel()
+            return
+
+        # Stop the preview and progress updates; keep the result signals connected.
+        for sig in (self.processing_worker.frame_processed,
+                    self.processing_worker.progress_update,
+                    self.processing_worker.progress_status_changed):
+            try:
+                sig.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        if getattr(self, "cancel_processsing_button", None) is not None:
+            self.cancel_processsing_button.setEnabled(False)
+            self.cancel_processsing_button.setText("Stopping…")
+        self.set_progress_status("Stopping… (finishing the current step)")
+        logger.info("Cancel requested; waiting for the worker to stop at the next checkpoint")
+        self.processing_thread.requestInterruption()
+
+    def on_video_cancelled(self, video_filename):
+        self._worker_active = False
+        logger.info(f"Worker stopped on {video_filename}")
+        if self._cancel_requested:
+            self._finish_cancel()
+
+    def on_video_failed(self, video_filename, message):
+        self._worker_active = False
+        if self._cancel_requested:
+            self._finish_cancel()
+            return
+        logger.error(f"Video failed: {video_filename}: {message}")
+        self.failed_videos.append((video_filename, message))
+        for i in range(self.video_list.rowCount()):
+            item = self.video_list.item(i, 0)
+            if item.data(Qt.ItemDataRole.UserRole) == self.current_video:
+                item.setText(f"❌ {_strip_status_emoji(item.text())}")
+                break
+        self._advance_after_video()
+
+    def _finish_cancel(self):
+        """Tear down after the worker has stopped (or when none was running)."""
+        self._worker_active = False
+        if self.processing_thread:
+            # The worker's run() has returned, so this only stops the idle event loop.
+            self.processing_thread.quit()
+            self.processing_thread.wait()
+            self.processing_thread.deleteLater()
+            self.processing_thread = None
+        if self.processing_worker:
+            self.processing_worker.deleteLater()
+            self.processing_worker = None
+
         release_sam_model()
         self.is_processing = False
         self.progress_display_dialog.close()
-        
+        if getattr(self, "cancel_processsing_button", None) is not None:
+            self.cancel_processsing_button.setEnabled(True)
+            self.cancel_processsing_button.setText("Cancel Processing")
+
         # Reset button states
         self.video_list.setEnabled(True)
         self.select_videos_button.setEnabled(True)
@@ -3516,29 +3664,6 @@ class MainWindow(QMainWindow):
         self.altitude_input.setEnabled(True)
         self.flight_location_input.setEnabled(True)
         self.update_remove_buttons()  # re-derives Remove All / Process from the list
-
-        if self.processing_thread:
-            # Disconnect all signals from the worker
-            if self.processing_worker:
-                self.processing_worker.progress_update.disconnect()
-                self.processing_worker.processing_complete.disconnect()
-                self.processing_worker.frame_processed.disconnect()
-
-            # Request the thread to stop
-            self.processing_thread.requestInterruption()
-            
-            # Wait for a short time for the thread to finish
-            if not self.processing_thread.wait(1000):  # Wait for 1 seconds
-                logger.warning("Thread did not finish in time, forcefully terminating")
-                self.processing_thread.terminate()
-                self.processing_thread.wait()
-
-            self.processing_thread.deleteLater()
-            self.processing_thread = None
-
-        if self.processing_worker:
-            self.processing_worker.deleteLater()
-            self.processing_worker = None
 
         self.progress_bar.hide()
         self.timer_label.hide()
@@ -3550,18 +3675,47 @@ class MainWindow(QMainWindow):
         # Reset video list items to clean state (no emojis)
         for i in range(self.video_list.rowCount()):
             item = self.video_list.item(i, 0)
-            clean_text = item.text().replace('🔎 ', '').replace('✅ ', '')
-            item.setText(clean_text)
+            item.setText(_strip_status_emoji(item.text()))
 
-        # Delete Experiment Directory
-        shutil.rmtree(self.current_output_dir)
+        finished = len(self.tracks)
+        keep = self._cancel_keep_finished and finished > 0
+        out_dir = getattr(self, "current_output_dir", None)
+        stopped_video = None
+        if self.current_video and os.path.basename(self.current_video) not in self.tracks:
+            stopped_video = os.path.basename(self.current_video)
 
         # Reset processing state
         self.current_video_index = 0
         self.processed_videos = 0
         self.tracks = {}
+        self._cancel_requested = False
+        self._cancel_keep_finished = False
 
-        logger.info("Processing cancelled")
+        # Background exports (clips, shark_frames/) may still be writing into the
+        # run folder: clean up only once the pool is idle, without blocking the GUI.
+        if out_dir:
+            self._cleanup_cancelled_output(out_dir, keep, stopped_video, finished)
+        logger.info("Processing cancelled (%s)", f"kept {finished} finished video(s)" if keep else "discarded")
+
+    def _cleanup_cancelled_output(self, out_dir, keep, stopped_video, finished, _tries=0):
+        if not self.postproc_pool.waitForDone(0) and _tries < 3000:  # poll up to ~10 min
+            QTimer.singleShot(200, lambda: self._cleanup_cancelled_output(
+                out_dir, keep, stopped_video, finished, _tries + 1))
+            return
+        if not os.path.isdir(out_dir):
+            return
+        if not keep:
+            try:
+                shutil.rmtree(out_dir)
+            except Exception as e:
+                logger.error(f"Could not delete cancelled run folder {out_dir}: {e}")
+            return
+        if stopped_video:
+            _remove_partial_video_outputs(out_dir, stopped_video)
+        QMessageBox.information(
+            self, "Processing Stopped",
+            f"Kept the results of {finished} finished video(s) in:\n{out_dir}\n\n"
+            "Open them from Review → Previous Experiments.")
 
     def update_remove_buttons(self):
         has_any_items = self.video_list.rowCount() > 0
@@ -3639,7 +3793,15 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(overall_progress)
 
     def processing_complete(self, tracks, video_filename):
+        self._worker_active = False
         self.tracks[video_filename] = tracks
+        if self._cancel_requested:
+            # The video finished just as Cancel was pressed: it counts as finished.
+            self._finish_cancel()
+            return
+        self._advance_after_video()
+
+    def _advance_after_video(self):
         self.current_detection_index = 0
         
         # Move to the next video
@@ -3816,7 +3978,18 @@ class MainWindow(QMainWindow):
         msg.setWindowTitle("Processing Complete")
         # total_detections is the number of tracks (one per shark), not raw detections —
         # label it as such. The [batch] log line reports both track and detection counts.
-        msg.setText(f"Processing completed!\n\nSharks detected: {total_detections}\nTime taken: {time_str}")
+        text = f"Processing completed!\n\nSharks detected: {total_detections}\nTime taken: {time_str}"
+        if self.failed_videos:
+            import log_config
+            msg.setWindowTitle("Processing Finished With Errors")
+            msg.setIcon(QMessageBox.Icon.Warning)
+            failed_lines = "\n".join(f"• {name}: {err}" for name, err in self.failed_videos)
+            text = (f"Processing finished, but {len(self.failed_videos)} video(s) FAILED and were "
+                    f"not analysed (their 0 detections mean nothing):\n{failed_lines}\n\n"
+                    f"Sharks detected in the other videos: {total_detections}\nTime taken: {time_str}")
+            if log_config.log_file_path:
+                text += f"\n\nDetails are in the log:\n{log_config.log_file_path}"
+        msg.setText(text)
         msg.exec()
         if tour := getattr(self, "_guided_tour", None):
             tour.acknowledge_processing_complete()
