@@ -27,7 +27,11 @@ Build the distributable app (PyInstaller):
 ```bash
 pyinstaller SharkEye.spec --noconfirm      # bundles model weights + Qt/torch/cv2 data into dist/
 ```
-`update_build_in_bucket.py` uploads a built `SharkEye_{macOS_Intel,macOS_Silicon,Windows}_*.zip` to the `sharkeye-app-build` GCS bucket. CI equivalents live in `.github/workflows/` (per-platform compile jobs).
+`update_build_in_bucket.py` uploads a built `SharkEye_{macOS_Intel,macOS_Silicon,Windows,Windows_Setup,Windows_GPU,Windows_GPU_Setup}_<date>.{dmg,zip,exe}` to the `sharkeye-app-build` GCS bucket; each prefix replaces only its own previous build. CI equivalents live in `.github/workflows/` (per-platform compile jobs).
+
+**Releases** run on a `v*` tag push (`git tag v1.2.3 && git push origin v1.2.3`), not on pushes to main. A manual run (`workflow_dispatch`) builds and smoke-tests, and publishes only with `publish` ticked. `latest_version.json` is written only after the bucket upload succeeds. Windows builds CPU-only torch by default; `torch_variant=cu118` builds the optional NVIDIA build (`..._GPU_...`), which does not touch `latest_version.json`.
+
+`SharkEye --smoke-test [REPORT]` (the built app or `python src/sharkeye_app.py`) builds the main window on the `minimal` Qt platform, runs YOLO and SAM once, and exits 0, or 1 with a traceback; every compile workflow runs it on the frozen app before packaging.
 
 ### Build maintenance (things that expire or drift)
 
@@ -40,7 +44,7 @@ The CI builds depend on things outside this repo that change on their own schedu
 - **torch and torchvision must be pinned as a matched pair** (`compile-app_macOS_M1.yaml`). `requirements.txt` is unpinned, and `ultralytics` pulls the latest torchvision, which upgrades torch past a torch-only pin. The workflow asserts the installed versions right after install. To upgrade: pick the pair from the [torchvision compatibility table](https://github.com/pytorch/vision#installation), change both the `pip install` line and the assert, rebuild, and launch the built app before releasing. The Intel and Windows workflows are not pinned; Intel is held back only because PyTorch stopped publishing Intel macOS wheels.
 - **torchvision's native ops library is bundled by `SharkEye.spec`, not by PyInstaller's hook.** It is loaded via `torch.ops.load_library()`, which import analysis can't see; torchvision 0.29 renamed it (`_C.so` → `_C_stable.so`) and the stock hook silently bundled nothing, so the app died at startup with `operator torchvision::nms does not exist`. The spec now collects every native lib in the torchvision package by suffix and aborts the build if no `_C*` library is found. If that abort fires after a torchvision upgrade, look at what the new wheel ships in `site-packages/torchvision/` and update the check.
 - **The Silicon app's minimum macOS is set by the bundled wheels, not by `runs-on:` or `MACOSX_DEPLOYMENT_TARGET`.** As of Dec 2026 it is **macOS 14**: torch (≥ 2.12), numpy, scipy and PyAV all resolve to `macosx_14_0_arm64` wheels, and OpenCV to `macosx_13_0`. pip picks the newest wheel tag the *runner's* OS allows, so a newer runner image can silently raise the floor — prefer the oldest hosted image. To check a built app: `otool -l <lib> | grep -A3 LC_BUILD_VERSION` (look at `minos`) across `Contents/Frameworks`. Lowering the floor means pinning older versions of all of those packages, not just torch.
-- **CI does not launch the built app.** A green build only means PyInstaller finished; packaging mistakes like the one above surface only when someone opens the `.app`/`.exe`. Always launch a new build once (from a terminal, to see the traceback) before distributing it.
+- **CI smoke-launches the built app** (`--smoke-test`, see above) and fails the job if it crashes, hangs (15 min) or cannot load a model. It does not process a real video or click through the UI, so still launch a new build once by hand before announcing it.
 
 The only unit tests are `tests/` (`python -m unittest discover -s tests`; needs pandas + numpy, no Qt/torch). The `*_test.yml` workflows are build/upload smoke checks, not unit tests.
 

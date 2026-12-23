@@ -7323,7 +7323,66 @@ def parse_args():
     parser.add_argument('--output_dir', type=str, default='./headless_predictions', help='Directory to store output predictions and CSV')
     parser.add_argument('--drone', type=str, default='Air 2S', help='Drone model, for per-video FOV / length calibration')
     parser.add_argument('--altitude', type=float, default=40.0, help='Flight altitude in meters, for length calibration')
+    parser.add_argument('--smoke-test', nargs='?', const='', default=None, metavar='REPORT',
+                        help='CI check for the built app: load every model once without a window, '
+                             'exit 0 on success and 1 on failure; progress goes to REPORT if given')
     return parser.parse_args()
+
+
+def run_smoke_test(report_path=''):
+    """`--smoke-test [REPORT]`: prove a (frozen) build can do real work, then exit.
+
+    CI runs this on the PyInstaller output, which otherwise is never launched; it catches
+    packaging mistakes such as a missing torchvision native ops library. It imports the
+    full stack, builds MainWindow on the `minimal` Qt platform, runs YOLO and SAM once,
+    and exits 0, or 1 with a traceback. The Qt event loop never starts, so the update
+    check, help-docs sync, tutorial and background model loader (all queued with
+    QTimer.singleShot) never run. Windowed builds have no console, so progress is also
+    written to REPORT.
+    """
+    import traceback
+    report = open(report_path, 'w', encoding='utf-8') if report_path else None
+
+    def log(msg):
+        line = f"[smoke] {msg}"
+        if report:
+            report.write(line + "\n")
+            report.flush()
+        if sys.stderr:
+            print(line, file=sys.stderr, flush=True)
+
+    code = 1
+    try:
+        os.environ["QT_QPA_PLATFORM"] = "minimal"
+        import torch
+        import torchvision
+        from torchvision.ops import nms
+        log(f"torch {torch.__version__} (cuda {torch.version.cuda}), torchvision {torchvision.__version__}, "
+            f"frozen={getattr(sys, 'frozen', False)}")
+        nms(torch.tensor([[0., 0., 10., 10.], [1., 1., 11., 11.]]), torch.tensor([0.9, 0.8]), 0.5)
+        log("torchvision::nms OK")
+        app = QApplication(sys.argv[:1])
+        apply_theme(app)
+        window = MainWindow()
+        log("MainWindow built")
+        device = select_torch_device()
+        model = YOLO(MODEL_PATH).to(device)
+        model(np.zeros((ORIGINAL_HEIGHT, ORIGINAL_WIDTH, 3), dtype=np.uint8), classes=[0], verbose=False)
+        log(f"YOLO inference OK on {device}")
+        predictor = get_sam_predictor()
+        predictor.set_image(np.zeros((640, 640, 3), dtype=np.uint8))
+        log("SAM OK")
+        find_pixel_length(np.pad(np.ones((20, 60), dtype=bool), 5))
+        log("mask measurement OK")
+        code = 0
+        log("PASS")
+    except BaseException:
+        log("FAIL\n" + traceback.format_exc())
+    finally:
+        if report:
+            report.close()
+    # Hard exit: skip Qt/torch teardown, which is not what this checks.
+    os._exit(code)
 
 def _install_qt_message_filter():
     """Route Qt's own log messages through Python, dropping one known-benign
@@ -7345,6 +7404,8 @@ if __name__ == '__main__':
     install_crash_handlers()
     _install_qt_message_filter()
     args = parse_args()
+    if args.smoke_test is not None:
+        run_smoke_test(args.smoke_test)
     if args.input_dir and args.output_dir:
         input_dir = Path(args.input_dir)
         output_dir = Path(args.output_dir)

@@ -37,6 +37,8 @@ DefaultGroupName={#MyAppName}
 OutputDir=SharkEyeInstaller
 OutputBaseFilename=SharkEye_Setup
 SolidCompression=yes
+Compression=lzma2/ultra64
+LZMAUseSeparateProcess=yes
 WizardStyle=modern dynamic
 
 [Languages]
