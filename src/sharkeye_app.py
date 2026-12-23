@@ -158,29 +158,34 @@ from theme import (
     FLAT_ICON_BUTTON,
 )
 
+# Pure helpers that used to live in this file (audit Part B, refactor step 1). They are
+# re-exported here so every existing caller (and `sharkeye_app.<name>`) is unchanged.
+from sharkeye.formatting import format_time, _csv_value_is_empty, _strip_status_emoji
+from sharkeye.domain.labels import DEFAULT_DETECTION_LABELS, YOLO_CLASS_NAMES, label_to_yolo_class
+from sharkeye.domain.drones import add_drone_to_settings
+from sharkeye.storage.experiment import (
+    validate_experiment_folder, validate_experiment_date, format_experiment_date,
+    get_experiment_video_names, add_experiment_info, EXPERIMENT_NOTE_FILENAME,
+    get_experiment_note_path, default_experiment_note, read_experiment_note,
+    write_experiment_note, build_experiment_display_name, _remove_partial_video_outputs,
+)
+from sharkeye.storage.experiment import write_detections_csv as _store_write_detections_csv
+from sharkeye.services.upload import (
+    UPLOAD_FOLDERS, UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H, UPLOAD_API_URL, UPLOAD_STATE_FILE,
+    UPLOAD_TIMEOUT_S, UPLOAD_MAX_ATTEMPTS, UPLOAD_BACKOFF_BASE_S, _downscale_image_bytes,
+    refresh_yolo_labels_from_csv, add_experiment_to_zip, _utc_now_iso, read_upload_state,
+    write_upload_state, experiment_fingerprint, pending_upload_experiments, upload_experiment,
+)
 
-DEFAULT_DETECTION_LABELS = [
-    "Shark", "Kelp", "Dolphin", "Surfer", "Boat", "Bird", "Duplicate", "Glare", "None", "Other"
-]
 
-# --- YOLO annotation format ---------------------------------------------------
-# Detections are stored on disk as YOLO — the single format for the review overlay,
-# the upload, and retraining. Each sampled frame gets a `frame_<NNNN>.txt` with a
-# line "class cx cy w h" (normalized 0-1, so it survives the <=1080p downscale at
-# upload), alongside a `meta.json` holding the per-frame data YOLO can't carry
-# (confidence, length, timestamp, length-source frame). The class map is fixed:
-# Shark -> 0, Kelp -> 1, everything else -> 2.
-YOLO_CLASS_NAMES = ["shark", "kelp", "other"]
+def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight_location,
+                         drone_type, altitude):
+    """The detection CSV writer with this module's current MODEL_PATH and build info."""
+    return _store_write_detections_csv(
+        tracks, output_dir, tracker, video_path=video_path, flight_location=flight_location,
+        drone_type=drone_type, altitude=altitude, model_path=MODEL_PATH,
+        build_info=get_build_info())
 
-
-def label_to_yolo_class(label):
-    """Map a review label to its YOLO class id (Shark->0, Kelp->1, everything else->2)."""
-    key = (label or "").strip().lower()
-    if key == "shark":
-        return 0
-    if key == "kelp":
-        return 1
-    return 2
 
 # DEFAULT_DRONE_SETTINGS now lives in `tracking` (imported above) so the GUI and the
 # headless CLIs resolve the same per-video FOV.
@@ -247,41 +252,6 @@ DEFAULT_PLAYBACK_SPEED = 0.5
 # 2688x1512 export size instead would cost ~37 ms per keystroke — too slow to feel live.
 PREVIEW_RENDER_WIDTH, PREVIEW_RENDER_HEIGHT = 640, 360
 PREVIEW_DISPLAY_WIDTH, PREVIEW_DISPLAY_HEIGHT = 360, 203
-
-
-def add_drone_to_settings(settings_obj, drone_name, width, height, fov_input):
-    """Validate and persist one drone/resolution entry into the ``drone_settings`` JSON.
-
-    Shared by the Settings page's "Add New Drone" button and the home screen's
-    "Add New Drone…" dropdown entry so the validation rules live in one place.
-    Returns an error message on rejection, or ``None`` on success.
-    """
-    drone_name = (drone_name or "").strip()
-    width = (width or "").strip()
-    height = (height or "").strip()
-    fov_input = (fov_input or "").strip()
-
-    if not drone_name or not width or not height or not fov_input:
-        return "All fields must be filled."
-    if not width.isdigit() or not height.isdigit():
-        return "Width and Height must be positive integers."
-    try:
-        fov_rad = float(fov_input)
-        if fov_rad <= 0:
-            raise ValueError
-    except ValueError:
-        return "FOV must be a positive number (in radians)."
-
-    value = settings_obj.value("drone_settings")
-    try:
-        drone_settings = json.loads(value) if value else {}
-    except (json.JSONDecodeError, TypeError):
-        drone_settings = {}
-
-    res_key = f"({width}, {height})"
-    drone_settings.setdefault(drone_name, {}).setdefault("Resolution", {})[res_key] = fov_rad
-    settings_obj.setValue("drone_settings", json.dumps(drone_settings))
-    return None
 
 
 # Cloud Function that serves version checks + build downloads (same endpoint the
@@ -2041,57 +2011,6 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
         logger.error(f"Training frame export failed: {e}")
 
 
-def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight_location,
-                         drone_type, altitude):
-    csv_path = os.path.join(output_dir, f'{Path(video_path).name}.csv')
-    with open(csv_path, 'w', newline='') as csvfile:
-        # 'Length (ft)' is the canonical length every downstream consumer should read:
-        # it resolves the precedence manual > SAM at write time (SAM here; the review
-        # editor overwrites it with the manual value when a human draws a line). The other
-        # length columns are provenance/diagnostics: 'Highest Confidence Length' is the SAM
-        # mask measurement; 'Longest Length' is now the bbox estimate at the best-confidence
-        # frame (a coarse cross-check), not the old outlier-prone max over every frame.
-        fieldnames = ['video_name', 'Flight Location', 'Drone', 'Altitude', 'Track Id', 'Length (ft)',
-                    'Highest Conf Timestamp',
-                    'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
-                    'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
-                    'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length', 'Label',
-                    'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
-        csv_writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        # Provenance: which detector weights and which app build produced these rows.
-        model_version = rs.model_version_string(MODEL_PATH)
-        app_version = rs.app_version_string(get_build_info())
-        csv_writer.writeheader()
-
-        for track_id, track in tracks.items():
-            meets_thresholds = tracker.is_significant_track(track) if tracker else True
-
-            csv_writer.writerow({
-                'video_name': video_path,
-                'Flight Location': flight_location,
-                'Drone': drone_type,        # persisted so the review editor auto-resolves FOV
-                'Altitude': altitude,
-                'Track Id': track_id,
-                'Length (ft)': track['longest_length'],   # canonical: SAM now, manual overrides in review
-                'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
-                'Longest Length Timestamp': CustomTracker._format_timestamp(track['longest_timestamp']),
-                'Highest Confidence': max(track['confidences']),
-                'Average Confidence': np.mean(track['confidences']),
-                'Lowest Confidence': min(track['confidences']),
-                'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
-                'Highest Confidence Length': track['longest_length'], # SAM mask measurement
-                'Number of Detections': len(track['confidences']),
-                'Meets Thresholds': meets_thresholds,
-                'Confidence of Longest Length': track['longest_conf'],
-                'manual_length_px': '',
-                'manual_length_ft': '',
-                # 'Label' + review columns: sub-threshold tracks are kept but labelled
-                # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
-                **rs.new_track_fields(meets_thresholds, model_version, app_version),
-            })
-        logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
-
-
 # Segmentation progress preview. Only small (<= SEG_PREVIEW_MAX_DIM) owned QImages
 # cross the thread boundary; the full-res best frame never leaves the job.
 SEG_PREVIEW_MAX_DIM = 960
@@ -2307,36 +2226,6 @@ class PostProcessJob(QRunnable):
             logger.error(f"Writing detection CSV failed: {e}")
         self._step += 1
         return t_seg, time.perf_counter() - t0
-
-
-def _strip_status_emoji(text):
-    """Remove the 🔎/✅/❌ status prefix from a video-list item's text."""
-    for prefix in ('🔎 ', '✅ ', '❌ '):
-        text = text.replace(prefix, '')
-    return text
-
-
-def _remove_partial_video_outputs(out_dir, video_filename):
-    """Delete the per-track files a cancelled video wrote before it stopped (images
-    from segmentation), so a kept run holds only complete videos. Matches only
-    `<stem>[.<ext>]_<trackID>[.<ext>]` names so other videos are never touched."""
-    stem = os.path.splitext(video_filename)[0]
-    pattern = re.compile(rf"^{re.escape(stem)}(\.[A-Za-z0-9]+)?_\d+(\.[A-Za-z0-9]+)?$")
-    for sub in ("frames", "bounding_boxes", "masks", "tracking_gifs", "shark_frames"):
-        folder = os.path.join(out_dir, sub)
-        if not os.path.isdir(folder):
-            continue
-        for name in os.listdir(folder):
-            if not pattern.match(name):
-                continue
-            path = os.path.join(folder, name)
-            try:
-                if os.path.isdir(path):
-                    shutil.rmtree(path)
-                else:
-                    os.remove(path)
-            except OSError as e:
-                logger.warning(f"Could not remove partial output {path}: {e}")
 
 
 class VideoProcessingWorker(QObject):
@@ -2772,170 +2661,6 @@ class DraggableListWidget(QListWidget):
     def updateInternalOrder(self):
         # This method will be implemented in the MainWindow class
         pass
-
-# Add this function at the top of the file, outside any class
-def format_time(seconds: float) -> str:
-    """Format seconds into a readable time string."""
-    if seconds < 60:
-        return f"{seconds:.2f} seconds"
-    elif seconds < 120:
-        return f"1 minute {seconds % 60:.0f} seconds"
-    else:
-        minutes = int(seconds // 60)
-        remaining_seconds = int(seconds % 60)
-        return f"{minutes} minutes {remaining_seconds} seconds"
-
-def _csv_value_is_empty(value) -> bool:
-    """True if a CSV cell is missing, NaN, or blank (used for optional manual lengths)."""
-    if value is None:
-        return True
-    try:
-        if pd.isna(value):
-            return True
-    except (TypeError, ValueError):
-        pass
-    return str(value).strip() == ""
-
-
-def validate_experiment_folder(experiment_folder):
-    """
-    Returns True if experiment folder contains nonempty detection results folder, else False.
-    """
-    detection_results_path  = Path(experiment_folder) / "detection_results"
-    if not detection_results_path.exists() or len(os.listdir(detection_results_path)) == 0:
-        return False
-    return True
-
-def validate_experiment_date(date_str):
-    """
-    Returns True if date_str matches the format <mmddYYYY_HHMMSS>, else False.
-    """
-    try:
-        datetime.strptime(date_str, "%m%d%Y_%H%M%S")
-        return True
-    except Exception:
-        return False
-
-def get_experiment_video_names(experiment_path: Path) -> list[str]:
-    """Return sorted unique video basenames for an experiment folder."""
-    video_names = set()
-    gif_dir = experiment_path / "tracking_gifs"
-    if gif_dir.is_dir():
-        for f in gif_dir.iterdir():
-            if f.name.lower().endswith((".mp4", ".gif")):
-                # Example: "clip.mp4_1.gif" or "TRIMMED_2023-05-05_Transect_DJI_0516.mp4_1.gif"
-                parts = f.name.rsplit("_", 1)
-                if len(parts) == 2:
-                    video_names.add(parts[0])
-                else:
-                    video_names.add(f.stem)
-
-    if not video_names:
-        results_dir = experiment_path / "detection_results"
-        if results_dir.is_dir():
-            for f in results_dir.iterdir():
-                if f.suffix.lower() == ".csv":
-                    video_names.add(f.name.removesuffix(".csv"))
-
-    return sorted(video_names)
-
-
-def add_experiment_info(experiment_path: Path): 
-    """
-    Given an experiment folder name (e.g. "09252025_110653"), returns a string like "(1 video, 3 sharks)".
-    Counts videos by unique video basenames in the masks folder, and sharks by number of mask images.
-    """
-    gif_dir = os.path.join(experiment_path, "tracking_gifs")
-    if not os.path.isdir(gif_dir):
-        return "(0 video, 0 sharks)"
-
-    gif_files = [f for f in os.listdir(gif_dir) if f.lower().endswith((".mp4", ".gif"))]
-    video_names = get_experiment_video_names(experiment_path)
-    num_videos = len(video_names)
-    num_sharks = len(gif_files)
-    return f"({num_videos} video{'s' if num_videos != 1 else ''}, {num_sharks} detection{'s' if num_sharks != 1 else ''})"
-
-EXPERIMENT_NOTE_FILENAME = "experiment_note.txt"
-
-
-def get_experiment_note_path(exp_dir: Path) -> Path:
-    return exp_dir / EXPERIMENT_NOTE_FILENAME
-
-
-def default_experiment_note(video_names: list[str]) -> str:
-    return ", ".join(video_names)
-
-
-def read_experiment_note(exp_dir: Path) -> str:
-    path = get_experiment_note_path(exp_dir)
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip()
-    video_names = get_experiment_video_names(exp_dir)
-    if video_names:
-        return default_experiment_note(video_names)
-    return ""
-
-
-def write_experiment_note(exp_dir: Path, note: str) -> None:
-    path = get_experiment_note_path(exp_dir)
-    note = note.strip()
-    if note:
-        path.write_text(note, encoding="utf-8")
-    elif path.exists():
-        path.write_text("", encoding="utf-8")
-
-
-def build_experiment_display_name(experiment_folder: str, exp_dir: Path) -> str:
-    exp_date = format_experiment_date(experiment_folder, to_human=True)
-    display = exp_date + " " + add_experiment_info(exp_dir)
-    note = read_experiment_note(exp_dir)
-    if note:
-        display = f"{display} — {note}"
-    return display
-
-
-def format_experiment_date(date_str, to_human=True):
-    """
-    Convert experiment folder name <mmddYYYY_HHMMSS> to human-readable <YYYY/m/d h:m:s AM/PM> and vice versa.
-    If to_human is True, convert folder name to human-readable.
-    If False, convert human-readable back to folder name.
-    """
-    if to_human:
-        # Folder name to human-readable
-        try:
-            dt = datetime.strptime(date_str, "%m%d%Y_%H%M%S")
-            return dt.strftime("%Y/%-m/%-d %I:%M:%S %p")  # mac/linux
-        except Exception:
-            try:
-                return datetime.strptime(date_str, "%m%d%Y_%H%M%S").strftime("%Y/%#m/%#d %I:%M:%S %p")  # windows
-            except Exception:
-                return date_str
-    else:
-        # Human-readable to folder name
-        try:
-            dt = datetime.strptime(date_str, "%Y/%m/%d %I:%M:%S %p")
-            return dt.strftime("%m%d%Y_%H%M%S")
-        except Exception:
-            # Try to parse with regex fallback
-            m = re.match(
-                r'(?P<Y>\d{4})/(?P<m>\d{1,2})/(?P<d>\d{1,2})\s+(?P<h>\d{1,2}):(?P<M>\d{2}):(?P<S>\d{2})\s+(?P<ampm>AM|PM)',
-                date_str
-            )
-            if m:
-                Y = int(m.group('Y'))
-                m_ = int(m.group('m'))
-                d_ = int(m.group('d'))
-                h  = int(m.group('h'))
-                M  = int(m.group('M'))
-                S  = int(m.group('S'))
-                ampm = m.group('ampm')
-                if ampm == 'PM' and h != 12:
-                    h += 12
-                if ampm == 'AM' and h == 12:
-                    h = 0
-                dt = datetime(Y, m_, d_, h, M, S)
-                return dt.strftime("%m%d%Y_%H%M%S")
-            return date_str
 
 
 class ModelLoader(QObject):
@@ -6883,291 +6608,10 @@ class MainWindow(QMainWindow):
             handle.screenChanged.connect(lambda _screen: self._refresh_logo())
         self._refresh_logo()
 
-# Experiment uploads go to a Cloud Function whose HTTP request is size-limited, so every
-# image is downscaled to <=1080p before zipping. 1080p JPGs are ~150-300 KB each. The
-# length-measurement artifacts (frames/, masks/) stay full-res on disk; shark_frames/ (the
-# per-shark training set) is now written at <=1080p directly (see encode_track_clips) since
-# that's all the uploader would keep anyway, so the re-encode below is usually a no-op for
-# those. bounding_boxes/ is intentionally excluded: it was a burned-in duplicate of frames/
-# reconstructable from the YOLO label + CSV, and is no longer generated.
-UPLOAD_FOLDERS = ['detection_results', 'false_positives',
-                  'frames', 'masks', 'shark_frames', rs.DELETED_TRACKS_DIR]
-UPLOAD_IMAGE_MAX_W = 1920
-UPLOAD_IMAGE_MAX_H = 1080
-
-
-def _downscale_image_bytes(path, max_w=UPLOAD_IMAGE_MAX_W, max_h=UPLOAD_IMAGE_MAX_H):
-    """Return JPG bytes for `path` scaled to fit (max_w, max_h) keeping aspect.
-
-    Returns None on any failure so the caller can fall back to shipping the file
-    verbatim. Images already within bounds are still re-encoded (harmless, keeps one
-    code path)."""
-    try:
-        img = cv2.imread(path)
-        if img is None:
-            return None
-        h, w = img.shape[:2]
-        scale = min(max_w / w, max_h / h, 1.0)
-        if scale < 1.0:
-            img = cv2.resize(img, (max(1, round(w * scale)), max(1, round(h * scale))),
-                             interpolation=cv2.INTER_AREA)
-        ok, enc = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        return enc.tobytes() if ok else None
-    except Exception:
-        return None
-
-
-def refresh_yolo_labels_from_csv(experiment_dir):
-    """Bake the reviewer's corrected labels into the YOLO .txt class column before upload.
-
-    Frames are written at inference time as class 0 (shark). The reviewer may then relabel
-    a track (Kelp, Boat, …); those corrections are persisted to detection_results/*.csv.
-    Here we map each track's current label -> class id (label_to_yolo_class) and rewrite
-    the class token of every frame_*.txt for that track, leaving the geometry untouched, so
-    the uploaded dataset trains on the corrected classes. Best-effort per track.
-
-    Each track's meta.json also gets 'label', 'review_status' and 'human_checked', so the
-    training side can keep only human-checked tracks (confirmed / relabelled). Tracks a
-    reviewer deleted are read from deleted_tracks/ and marked 'deleted'; a track with no
-    CSV row at all (deleted before review status existed) is marked 'deleted' too."""
-    frames_root = os.path.join(experiment_dir, "shark_frames")
-    if not os.path.isdir(frames_root):
-        return
-    by_track = rs.review_rows_by_track(experiment_dir)
-    for dir_name in os.listdir(frames_root):
-        track_dir = os.path.join(frames_root, dir_name)
-        if not os.path.isdir(track_dir) or "_" not in dir_name:
-            continue
-        video_base, track_id = dir_name.rsplit("_", 1)  # "DJI_0033.MP4_7"
-        label, status = by_track.get((video_base, track_id), (None, rs.STATUS_DELETED))
-        cls = label_to_yolo_class(label)
-        for fn in os.listdir(track_dir):
-            if not fn.endswith(".txt"):
-                continue
-            p = os.path.join(track_dir, fn)
-            try:
-                with open(p) as tf:
-                    line = tf.read().strip()
-                if not line:
-                    continue  # negative frame — no box to reclass
-                parts = line.split()
-                parts[0] = str(cls)
-                with open(p, "w") as tf:
-                    tf.write(" ".join(parts) + "\n")
-            except Exception as e:
-                logger.warning(f"[upload] could not relabel {p}: {e}")
-        meta_path = os.path.join(track_dir, "meta.json")
-        if os.path.exists(meta_path):
-            try:
-                with open(meta_path) as f:
-                    meta = json.load(f)
-                meta.update({
-                    'label': None if _csv_value_is_empty(label) else str(label),
-                    'review_status': status,
-                    'human_checked': rs.is_human_checked(status),
-                })
-                with open(meta_path, "w") as f:
-                    json.dump(meta, f)
-            except Exception as e:
-                logger.warning(f"[upload] could not stamp review status into {meta_path}: {e}")
-
-
-def add_experiment_to_zip(zipf, experiment_dir, folders=UPLOAD_FOLDERS):
-    """Add an experiment's upload folders to an open ZipFile, downscaling images.
-
-    Any .jpg/.jpeg/.png is downscaled to <=1080p (see _downscale_image_bytes); everything
-    else — CSVs, the YOLO frame_*.txt labels, meta.json, classes.txt — is added verbatim.
-    Returns the number of files written."""
-    count = 0
-    for folder in folders:
-        folder_path = os.path.join(experiment_dir, folder)
-        if not os.path.exists(folder_path):
-            logger.warning(f"[upload]   skipping missing folder: {folder}")
-            continue
-        for root, _, files in os.walk(folder_path):
-            for file in files:
-                file_path = os.path.join(root, file)
-                arcname = os.path.relpath(file_path, experiment_dir)
-                if file.lower().endswith(('.jpg', '.jpeg', '.png')):
-                    data = _downscale_image_bytes(file_path)
-                    if data is not None:
-                        zipf.writestr(arcname, data)
-                    else:
-                        zipf.write(file_path, arcname)
-                else:
-                    zipf.write(file_path, arcname)
-                count += 1
-    return count
-
-
-UPLOAD_API_URL = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
-# Small per-experiment record of upload attempts, so a dropped or interrupted upload
-# can be retried (offered at the next launch) and an unchanged experiment is not
-# re-sent by auto-upload. Lives in the experiment folder; never uploaded itself.
-UPLOAD_STATE_FILE = "upload_state.json"
-UPLOAD_TIMEOUT_S = (15, 600)  # (connect, read) seconds for one POST
-UPLOAD_MAX_ATTEMPTS = 4
-UPLOAD_BACKOFF_BASE_S = 2.0  # 2s, 4s, 8s (+ up to 1s jitter) between attempts
 
 # Upload jobs still running; holds references so they outlive the dialog that
 # started them, and lets closeEvent warn before quitting mid-upload.
 _ACTIVE_UPLOAD_JOBS = set()
-
-
-def _utc_now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def read_upload_state(experiment_dir):
-    try:
-        with open(os.path.join(experiment_dir, UPLOAD_STATE_FILE), "r", encoding="utf-8") as fh:
-            state = json.load(fh)
-        return state if isinstance(state, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def write_upload_state(experiment_dir, **fields):
-    """Merge `fields` into the experiment's upload_state.json (atomic replace)."""
-    state = read_upload_state(experiment_dir)
-    state.update(fields)
-    path = os.path.join(experiment_dir, UPLOAD_STATE_FILE)
-    tmp = path + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2)
-        os.replace(tmp, path)
-    except OSError as e:
-        logger.warning(f"[upload] could not write {path}: {e}")
-    return state
-
-
-def experiment_fingerprint(experiment_dir, folders=UPLOAD_FOLDERS):
-    """sha256 over the relative path and content of every file that gets uploaded."""
-    h = hashlib.sha256()
-    for folder in folders:
-        folder_path = os.path.join(experiment_dir, folder)
-        if not os.path.isdir(folder_path):
-            continue
-        for root, dirs, files in os.walk(folder_path):
-            dirs.sort()
-            for name in sorted(files):
-                file_path = os.path.join(root, name)
-                h.update(os.path.relpath(file_path, experiment_dir).encode("utf-8", "replace"))
-                h.update(b"\0")
-                try:
-                    with open(file_path, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(1 << 20), b""):
-                            h.update(chunk)
-                except OSError:
-                    h.update(b"<unreadable>")
-                h.update(b"\0")
-    return h.hexdigest()
-
-
-def pending_upload_experiments():
-    """Experiments whose last requested upload did not complete."""
-    pending = []
-    root = get_results_dir()
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return pending
-    for name in names:
-        exp = os.path.join(root, name)
-        if os.path.isfile(os.path.join(exp, UPLOAD_STATE_FILE)):
-            if read_upload_state(exp).get("status") in ("uploading", "failed"):
-                pending.append(exp)
-    return pending
-
-
-def upload_experiment(api_url, experiment_dir, status_cb=None, skip_if_unchanged=False,
-                      sleep=time.sleep):
-    """Zip one experiment to a temp file and POST it, with a timeout and retries.
-
-    Retries connection errors, timeouts, 408/429 and 5xx with exponential backoff;
-    other 4xx fail at once. Records every outcome in upload_state.json.
-    Returns (success, message).
-    NOTE: still one request per experiment to the Cloud Function, so its request-size
-    limit applies. Chunked/resumable uploads need signed GCS resumable-upload URLs
-    from the backend (follow-up)."""
-    experiment_dir = str(experiment_dir)
-    name = Path(experiment_dir).name
-    zip_name = f"{name}.zip"
-
-    def status(msg):
-        logger.info(f"[upload] {msg}")
-        if status_cb:
-            status_cb(msg)
-
-    tmp_path = None
-    try:
-        status(f"Preparing {name}…")
-        # Bake the reviewer's corrected labels into the YOLO class column first.
-        refresh_yolo_labels_from_csv(experiment_dir)
-        fingerprint = experiment_fingerprint(experiment_dir)
-        prev = read_upload_state(experiment_dir)
-        if (skip_if_unchanged and prev.get("status") == "uploaded"
-                and prev.get("fingerprint") == fingerprint):
-            status(f"{name}: already uploaded, no changes since")
-            return True, "Already uploaded (no changes since the last upload)"
-        attempts_total = int(prev.get("attempts", 0) or 0)
-        write_upload_state(experiment_dir, status="uploading", fingerprint=fingerprint,
-                           requested_at=_utc_now_iso(), last_error="")
-
-        # Zip to a temp file rather than memory, so a retry re-sends without re-zipping.
-        fd, tmp_path = tempfile.mkstemp(prefix=f"sharkeye_{name}_", suffix=".zip")
-        with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(fh, "w") as zipf:
-            # 'shark_frames' = every sampled frame per shark + YOLO labels; images
-            # are downscaled to <=1080p to keep the upload under the size limit.
-            file_count = add_experiment_to_zip(zipf, experiment_dir)
-        zip_size = os.path.getsize(tmp_path)
-        logger.info(f"[upload] {zip_name}: {file_count} file(s), {zip_size / 1024:.1f} KB; POST -> {api_url}")
-
-        last_error = ""
-        attempt = 0
-        for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
-            status(f"Uploading {name} ({zip_size / 1e6:.1f} MB), attempt {attempt}/{UPLOAD_MAX_ATTEMPTS}…")
-            attempts_total += 1
-            retryable = False
-            try:
-                with open(tmp_path, "rb") as fh:
-                    response = requests.post(api_url, files={"file": (zip_name, fh, "application/zip")},
-                                             timeout=UPLOAD_TIMEOUT_S)
-                if response.status_code < 400:
-                    logger.info(f"[upload] {zip_name}: SUCCESS (HTTP {response.status_code})")
-                    write_upload_state(experiment_dir, status="uploaded", uploaded_at=_utc_now_iso(),
-                                       attempts=attempts_total, last_error="", zip_bytes=zip_size)
-                    return True, "Folder uploaded successfully"
-                last_error = f"HTTP {response.status_code}"
-                if response.status_code == 413:
-                    last_error += " (experiment is larger than the upload endpoint accepts)"
-                retryable = response.status_code in (408, 429) or response.status_code >= 500
-            except (requests.ConnectionError, requests.Timeout) as e:
-                last_error = f"{type(e).__name__}: {e}"
-                retryable = True
-            except requests.RequestException as e:
-                last_error = f"{type(e).__name__}: {e}"
-            logger.error(f"[upload] {zip_name}: attempt {attempt} failed: {last_error}")
-            write_upload_state(experiment_dir, status="failed", attempts=attempts_total,
-                               last_attempt_at=_utc_now_iso(), last_error=last_error)
-            if not retryable or attempt == UPLOAD_MAX_ATTEMPTS:
-                break
-            delay = UPLOAD_BACKOFF_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, 1)
-            status(f"{name}: {last_error}; retrying in {delay:.0f}s…")
-            sleep(delay)
-        return False, f"Upload failed after {attempt} attempt(s): {last_error}"
-    except Exception as e:
-        logger.exception(f"[upload] {zip_name}: FAILED (unexpected error)")
-        write_upload_state(experiment_dir, status="failed", last_attempt_at=_utc_now_iso(),
-                           last_error=str(e))
-        return False, f"An unexpected error occurred: {e}"
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
 
 class UploadJob(QObject):

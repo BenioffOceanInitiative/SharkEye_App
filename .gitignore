@@ -44,3 +44,4 @@ assets/images/image_sources.txt
 scratch_test/
 perf.txt
 /tests/__pycache__/
+/src/sharkeye/**/__pycache__/

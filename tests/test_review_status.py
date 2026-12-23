@@ -1,13 +1,11 @@
 """Unit tests for the detection_results review-status format (schema 2).
 
 Run from the repo root:  python -m unittest discover -s tests
-Needs pandas + numpy (the app's own deps); does not need Qt, torch or model weights:
-the two functions taken from sharkeye_app.py are lifted out of its source with `ast`.
+Needs pandas + numpy (the app's own deps); does not need Qt or model weights. The
+upload relabel and the CSV writer are imported from src/sharkeye/ (refactor step 1).
 """
-import ast
 import csv
 import json
-import logging
 import os
 import sys
 import tempfile
@@ -18,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import review_status as rs  # noqa: E402
+from unittest import mock  # noqa: E402
 
 try:
     import numpy as np
@@ -51,22 +50,6 @@ def _write_csv(path, header, rows):
 def _read_csv(path):
     with open(path, newline="") as f:
         return list(csv.DictReader(f))
-
-
-def _lift(names, namespace):
-    """exec the named top-level functions / MainWindow-or-worker methods of sharkeye_app.py."""
-    src = (ROOT / "src" / "sharkeye_app.py").read_text()
-    tree = ast.parse(src)
-    found = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in names and node.name not in found:
-            found[node.name] = node
-    missing = set(names) - set(found)
-    assert not missing, f"not found in sharkeye_app.py: {missing}"
-    for name in names:
-        exec(compile(ast.Module(body=[found[name]], type_ignores=[]), "sharkeye_app.py", "exec"),
-             namespace)
-    return namespace
 
 
 class PureFormatTests(unittest.TestCase):
@@ -196,9 +179,7 @@ class ExperimentFolderTests(unittest.TestCase):
         self.assertEqual(by_track[("a.MP4", "2")], ("Shark", "deleted"))
 
     def test_refresh_yolo_labels_stamps_meta(self):
-        ns = _lift(["label_to_yolo_class", "_csv_value_is_empty", "refresh_yolo_labels_from_csv"],
-                   {"os": os, "json": json, "csv": csv, "pd": pd, "rs": rs,
-                    "logger": logging.getLogger("test")})
+        from sharkeye.services.upload import refresh_yolo_labels_from_csv
         header = LEGACY_HEADER + rs.REVIEW_COLUMNS
         r1 = {**_legacy_row(1), **rs.new_track_fields(True)}
         r2 = {**_legacy_row(2), **rs.new_track_fields(False)}
@@ -211,7 +192,7 @@ class ExperimentFolderTests(unittest.TestCase):
             (d / "frame_0000.txt").write_text("0 0.5 0.5 0.1 0.1\n")
             (d / "frame_0001.txt").write_text("")
             (d / "meta.json").write_text(json.dumps({"track_id": tid}))
-        ns["refresh_yolo_labels_from_csv"](str(self.exp))
+        refresh_yolo_labels_from_csv(str(self.exp))
 
         def state(tid):
             d = self.exp / "shark_frames" / f"a.MP4_{tid}"
@@ -233,21 +214,19 @@ class ExperimentFolderTests(unittest.TestCase):
             def is_significant_track(self, track):
                 return track["sig"]
 
-        ns = _lift(["write_detections_csv"],
-                   {"csv": csv, "os": os, "np": np, "Path": Path, "rs": rs,
-                    "CustomTracker": _Tracker, "MODEL_PATH": str(self.exp / "nope.pt"),
-                    "get_build_info": lambda: {"os": "macOS", "commit": "abcdef0123456789"},
-                    "logger": logging.getLogger("test")})
+        from sharkeye.storage import experiment
 
         def track(sig, conf):
             return {"sig": sig, "longest_length": 5.0, "best_timestamp": 1, "longest_timestamp": 2,
                     "confidences": [conf], "best_length": 4.0, "longest_conf": conf}
 
         self.det.mkdir(parents=True)
-        ns["write_detections_csv"]({1: track(True, 0.9), 2: track(False, 0.2)},
-                                   str(self.det), tracker=_Tracker(),
-                                   video_path="/videos/DJI_0001.MP4", flight_location="Beach",
-                                   drone_type="Air 2S", altitude=40)
+        with mock.patch.object(experiment, "CustomTracker", _Tracker):
+            experiment.write_detections_csv(
+                {1: track(True, 0.9), 2: track(False, 0.2)}, str(self.det), tracker=_Tracker(),
+                video_path="/videos/DJI_0001.MP4", flight_location="Beach",
+                drone_type="Air 2S", altitude=40, model_path=str(self.exp / "nope.pt"),
+                build_info={"os": "macOS", "commit": "abcdef0123456789"})
         out = _read_csv(self.det / "DJI_0001.MP4.csv")
         self.assertEqual(list(out[0].keys())[:len(LEGACY_HEADER)], LEGACY_HEADER)
         self.assertEqual([(r["Label"], r["model_label"], r["review_status"]) for r in out],
