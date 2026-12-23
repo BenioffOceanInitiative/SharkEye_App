@@ -242,3 +242,253 @@ def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight
                 **rs.new_track_fields(meets_thresholds, model_version, app_version),
             })
         logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
+
+
+# --- ExperimentStore -------------------------------------------------------------
+
+DETECTION_RESULTS_DIR = "detection_results"
+
+# set_track_label outcomes (MainWindow turns them into its failure messages).
+LABEL_SAVED = "saved"
+LABEL_MISSING_CSV = "missing_csv"
+LABEL_MISSING_COLUMNS = "missing_columns"
+LABEL_TRACK_NOT_FOUND = "track_not_found"
+
+
+def detection_results_dir(output_dir):
+    """``<output_dir>/detection_results`` as a string (the worker's os.path form)."""
+    return os.path.join(output_dir, DETECTION_RESULTS_DIR)
+
+
+class ExperimentStore:
+    """Every read and write of an experiment's files under one results root
+    (``results/<MMDDYYYY_HHMMSS>/...``): the detection CSVs, deleted_tracks, notes and
+    the per-track image/clip folders. No Qt and no dialogs: callers keep the UI and
+    turn the return values or exceptions into messages.
+
+    Detection CSVs are read with plain ``pd.read_csv``, so legacy CSVs without the
+    schema-2 review columns read as they always did (``rs.normalize_review_status``
+    treats the missing column as 'unreviewed'). Writes use ``to_csv(index=False)``.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+
+    @classmethod
+    def for_dir(cls, experiment_dir):
+        """(store, experiment name) for a full experiment folder path."""
+        p = Path(experiment_dir)
+        return cls(p.parent), p.name
+
+    # -- paths --------------------------------------------------------------------
+    def list_experiments(self):
+        """Experiment folder names, newest first: a <mmddYYYY_HHMMSS> name and a
+        non-empty detection_results folder. Raises if the root is missing."""
+        return [name for name in sorted(os.listdir(self.root), reverse=True)
+                if validate_experiment_date(name)
+                and validate_experiment_folder(self.experiment_dir(name))]
+
+    def experiment_dir(self, experiment) -> Path:
+        return self.root / str(experiment)
+
+    def subdir(self, experiment, name) -> Path:
+        """A per-experiment folder: frames, masks, tracking_gifs, shark_frames, ..."""
+        return self.experiment_dir(experiment) / name
+
+    def detection_dir(self, experiment) -> Path:
+        return self.subdir(experiment, DETECTION_RESULTS_DIR)
+
+    def detection_csv_path(self, experiment, csv_name) -> Path:
+        return self.detection_dir(experiment) / csv_name
+
+    def list_detection_csvs(self, experiment):
+        """Sorted paths of the experiment's detection CSVs ('.csv', any case).
+        Raises FileNotFoundError when detection_results is missing; callers that
+        tolerate that check ``detection_dir(...).is_dir()`` first."""
+        det_dir = self.detection_dir(experiment)
+        return [det_dir / name for name in sorted(os.listdir(det_dir))
+                if name.lower().endswith(".csv")]
+
+    # -- detection CSVs -------------------------------------------------------------
+    @staticmethod
+    def read_csv(csv_path):
+        import pandas as pd
+        return pd.read_csv(csv_path)
+
+    def read_detections(self, experiment, csv_name):
+        return self.read_csv(self.detection_csv_path(experiment, csv_name))
+
+    def write_detections(self, experiment, csv_name, df):
+        df.to_csv(self.detection_csv_path(experiment, csv_name), index=False)
+
+    def count_tracks(self, experiment):
+        """(rows across every detection CSV, whether every CSV could be read).
+        An unreadable CSV makes the count a lower bound."""
+        det_dir = self.detection_dir(experiment)
+        total, reliable = 0, True
+        if det_dir.exists():
+            for csv_file in self.list_detection_csvs(experiment):
+                try:
+                    total += len(self.read_csv(csv_file))
+                except Exception as e:
+                    # A CSV we can't read (corrupt / locked) means the count is a
+                    # lower bound. Deleting the whole experiment on an undercount
+                    # would wipe other videos' results, so mark the count untrusted
+                    # and fall through to per-track deletion instead.
+                    logger.warning(f"Could not read {csv_file} while counting tracks; "
+                                   f"will not delete whole experiment: {e}")
+                    reliable = False
+        return total, reliable
+
+    def track_drone_altitude(self, experiment, csv_name, track_id):
+        """(drone or None, altitude float or None) recorded for a track. Legacy CSVs
+        without the Drone/Altitude columns, a missing CSV or any error give (None, None)."""
+        from sharkeye.formatting import _csv_value_is_empty
+        try:
+            csv_path = self.detection_csv_path(experiment, csv_name)
+            if not csv_path.exists():
+                return (None, None)
+            df = self.read_csv(csv_path)
+            m = df["Track Id"].astype(int) == int(track_id)
+            if not m.any():
+                return (None, None)
+            rowdata = df[m].iloc[0]
+            drone = rowdata["Drone"] if "Drone" in df.columns else None
+            alt = rowdata["Altitude"] if "Altitude" in df.columns else None
+            drone = str(drone) if not _csv_value_is_empty(drone) else None
+            try:
+                alt = float(alt) if not _csv_value_is_empty(alt) else None
+            except (TypeError, ValueError):
+                alt = None
+            return (drone, alt)
+        except Exception:
+            return (None, None)
+
+    def set_manual_length(self, experiment, csv_name, track_id, length_px, length_ft):
+        """Store a manual line length on a track's row and re-resolve the canonical
+        'Length (ft)' (manual > SAM). Raises FileNotFoundError / ValueError / IO errors."""
+        csv_path = self.detection_csv_path(experiment, csv_name)
+        if not csv_path.exists():
+            raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+        df = self.read_csv(csv_path)
+        # An all-blank column reads back as float64 (all-NaN), and pandas then rejects a
+        # "" write into it ("Invalid value '' for dtype 'float64'"). Coerce the columns we
+        # touch to object dtype so both blanks and floats are accepted.
+        for col in ("manual_length_px", "manual_length_ft", "Length (ft)"):
+            if col not in df.columns:
+                df[col] = ""
+            df[col] = df[col].astype(object)
+
+        mask = df["Track Id"].astype(int) == int(track_id)
+        if not mask.any():
+            raise ValueError(f"Track {track_id} not found in {csv_path}")
+
+        df.loc[mask, "manual_length_px"] = length_px
+        df.loc[mask, "manual_length_ft"] = length_ft if length_ft is not None else ""
+        # Re-resolve the canonical 'Length (ft)' with precedence manual > SAM, so every
+        # CSV consumer gets the human's correction without reimplementing the fallback.
+        if length_ft is not None:
+            df.loc[mask, "Length (ft)"] = length_ft
+        elif "Highest Confidence Length" in df.columns:
+            df.loc[mask, "Length (ft)"] = df.loc[mask, "Highest Confidence Length"]
+        df.to_csv(csv_path, index=False)
+
+    def set_track_label(self, experiment, csv_name, track_id, new_label):
+        """Save a reviewer's label on a track's rows and record the review status
+        (a new label is 'relabelled'; the label already saved counts as 'confirmed').
+        Returns (outcome, csv_path), outcome one of the LABEL_* constants. Other
+        errors (unreadable CSV, bad track id) raise."""
+        csv_path = self.detection_csv_path(experiment, csv_name)
+        if not csv_path.exists():
+            return LABEL_MISSING_CSV, csv_path
+
+        df = self.read_csv(csv_path)
+        if 'Track Id' not in df.columns or 'Label' not in df.columns:
+            return LABEL_MISSING_COLUMNS, csv_path
+
+        # Update all rows matching this track id (normally one)
+        mask = df['Track Id'].astype(int) == int(track_id)
+        if not mask.any():
+            return LABEL_TRACK_NOT_FOUND, csv_path
+        old_label = df.loc[mask, 'Label'].iloc[0]
+        df['Label'] = df['Label'].astype(object)
+        rs.mark_rows(df, mask, rs.status_after_label_change(old_label, new_label))
+        df.loc[mask, 'Label'] = new_label
+        df.to_csv(csv_path, index=False)
+        return LABEL_SAVED, csv_path
+
+    def confirm_unreviewed_tracks(self, experiment):
+        """Mark the experiment's unreviewed tracks 'confirmed' (see rs.confirm_unreviewed_tracks)."""
+        return rs.confirm_unreviewed_tracks(self.experiment_dir(experiment))
+
+    # -- deleting a track -------------------------------------------------------------
+    def delete_track(self, experiment, csv_name, track_id):
+        """Delete a track's files and CSV row; its row is kept in deleted_tracks/.
+
+        When it is the last track of the whole experiment (and every CSV could be
+        counted), the experiment folder is removed instead. Returns True when the
+        experiment folder was removed, False when only the track was."""
+        exp_dir = self.experiment_dir(experiment)
+
+        # Only wipe the entire experiment when we're certain the track being deleted
+        # is genuinely the last one across every video in it.
+        total_tracks, count_reliable = self.count_tracks(experiment)
+        if count_reliable and total_tracks == 1:
+            try:
+                shutil.rmtree(exp_dir)
+                logger.info(f"Deleted experiment directory: {exp_dir}")
+                return True
+            except Exception as e:
+                logger.error(f"Error deleting experiment directory {exp_dir}: {e}")
+
+        # Delete track-specific files
+        deleted_files = 0
+        for folder in ("bounding_boxes", "frames", "masks", "tracking_gifs"):
+            folder_path = exp_dir / folder
+            pattern = f"{Path(csv_name).stem}_{track_id}.*"
+            for file in folder_path.glob(pattern):
+                try:
+                    file.unlink()
+                    deleted_files += 1
+                except Exception as e:
+                    logger.error(f"Error deleting {file}: {e}")
+        logger.info(f"Deleted track {track_id} from {csv_name} ({deleted_files} files removed)")
+
+        # Remove row from CSV in detection_results
+        csv_path = self.detection_csv_path(experiment, csv_name)
+        if csv_path.exists():
+            # Keep the deleted row (review_status 'deleted') so the upload still tells
+            # training this track was rejected by a reviewer. Its shark_frames stay too.
+            try:
+                rs.archive_deleted_track(exp_dir, csv_name, track_id)
+            except Exception as e:
+                logger.error(f"Could not record deleted track {track_id} from {csv_name}: {e}")
+            try:
+                df = self.read_csv(csv_path)
+                if len(df) == 1:
+                    logger.info(f"Removing last detection for video. Deleting CSV")
+                    csv_path.unlink()
+                else:
+                    df = df[df['Track Id'].astype(int) != int(track_id)]
+                    df.to_csv(csv_path, index=False)
+                    logger.info(f"Removed track {track_id} from {csv_path}")
+            except Exception as e:
+                logger.error(f"Error updating CSV {csv_path}: {e}")
+        return False
+
+    def read_deleted_tracks(self, experiment, csv_name):
+        """The archived rows of tracks deleted from ``csv_name`` (empty frame if none)."""
+        import pandas as pd
+        path = self.subdir(experiment, rs.DELETED_TRACKS_DIR) / csv_name
+        return pd.read_csv(path) if path.exists() else pd.DataFrame()
+
+    # -- notes ---------------------------------------------------------------------------
+    def read_note(self, experiment) -> str:
+        return read_experiment_note(self.experiment_dir(experiment))
+
+    def write_note(self, experiment, note) -> None:
+        write_experiment_note(self.experiment_dir(experiment), note)
+
+    def display_name(self, experiment) -> str:
+        return build_experiment_display_name(str(experiment), self.experiment_dir(experiment))

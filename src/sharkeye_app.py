@@ -169,6 +169,17 @@ from sharkeye.storage.experiment import (
     get_experiment_note_path, default_experiment_note, read_experiment_note,
     write_experiment_note, build_experiment_display_name, _remove_partial_video_outputs,
 )
+# Experiment IO (refactor step 4): every detection-CSV / deleted_tracks / note read and
+# write goes through ExperimentStore; the GUI keeps the dialogs.
+from sharkeye.storage.experiment import (
+    ExperimentStore, detection_results_dir, LABEL_MISSING_CSV, LABEL_MISSING_COLUMNS,
+    LABEL_TRACK_NOT_FOUND,
+)
+
+
+def experiment_store():
+    """An ExperimentStore over the current results folder (resolved on each call)."""
+    return ExperimentStore(get_results_dir())
 from sharkeye.storage.experiment import write_detections_csv as _store_write_detections_csv
 from sharkeye.services.upload import (
     UPLOAD_FOLDERS, UPLOAD_IMAGE_MAX_W, UPLOAD_IMAGE_MAX_H, UPLOAD_API_URL, UPLOAD_STATE_FILE,
@@ -830,13 +841,13 @@ class HistoricalExperimentsPage(QWidget):
         for exp in selected:
             try:
                 exp_path = Path(exp) if not isinstance(exp, Path) else exp
-                det_dir = exp_path / "detection_results"
-                if not det_dir.exists() or not det_dir.is_dir():
+                store, exp_name = ExperimentStore.for_dir(exp_path)
+                if not store.detection_dir(exp_name).is_dir():
                     continue
 
-                for csv_file in sorted(det_dir.glob("*.csv")):
+                for csv_file in store.list_detection_csvs(exp_name):
                     try:
-                        df = pd.read_csv(csv_file)
+                        df = store.read_csv(csv_file)
                         # Add provenance columns so user knows origin
                         df.insert(0, "experiment_folder", exp_path.name)
                         df.insert(1, "csv_source", csv_file.name)
@@ -921,29 +932,28 @@ class HistoricalExperimentsPage(QWidget):
 
 
     def populate_experiment_table(self):
-        experiments_root = get_results_dir()
+        store = experiment_store()
         # newest-first
         
         self.historical_experiments_settings.clearContents()
         self.historical_experiments_settings.setRowCount(0)
 
-        for experiment in sorted(os.listdir(experiments_root), reverse=True):
-            if validate_experiment_date(experiment) and validate_experiment_folder(Path(experiments_root) / experiment):
-                # First Column: Checkbox
-                checkbox = QCheckBox()
-                checkbox.setStyleSheet("margin-left:9%; margin-right:2.5%;")
+        for experiment in store.list_experiments():
+            # First Column: Checkbox
+            checkbox = QCheckBox()
+            checkbox.setStyleSheet("margin-left:9%; margin-right:2.5%;")
 
-                # Second Column: Experiments
-                row_position = self.historical_experiments_settings.rowCount()
-                exp_dir = Path(experiments_root) / experiment
-                exp_date = format_experiment_date(experiment, to_human=True)
-                exp_disp = exp_date + " " + add_experiment_info(exp_dir)
+            # Second Column: Experiments
+            row_position = self.historical_experiments_settings.rowCount()
+            exp_dir = store.experiment_dir(experiment)
+            exp_date = format_experiment_date(experiment, to_human=True)
+            exp_disp = exp_date + " " + add_experiment_info(exp_dir)
 
-                item = QTableWidgetItem(exp_disp)
-                item.setData(Qt.ItemDataRole.UserRole, exp_dir)
-                self.historical_experiments_settings.insertRow(row_position)
-                self.historical_experiments_settings.setItem(row_position, 1, item)
-                self.historical_experiments_settings.setCellWidget(row_position, 0, checkbox)
+            item = QTableWidgetItem(exp_disp)
+            item.setData(Qt.ItemDataRole.UserRole, exp_dir)
+            self.historical_experiments_settings.insertRow(row_position)
+            self.historical_experiments_settings.setItem(row_position, 1, item)
+            self.historical_experiments_settings.setCellWidget(row_position, 0, checkbox)
                 
         
         self.historical_experiments_settings.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -2129,7 +2139,7 @@ class PostProcessJob(QRunnable):
         self._emit('csv', f"Writing results CSV · {self._video_suffix()}")
         t0 = time.perf_counter()
         try:
-            write_detections_csv(tracks, os.path.join(self.output_dir, 'detection_results'),
+            write_detections_csv(tracks, detection_results_dir(self.output_dir),
                                  tracker, **ctx['csv'])
         except Exception as e:
             logger.error(f"Writing detection CSV failed: {e}")
@@ -2235,7 +2245,7 @@ class VideoProcessingWorker(QObject):
 
         os.makedirs(os.path.join(self.output_dir, 'frames'), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, 'false_positives'), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, 'detection_results'), exist_ok=True)
+        os.makedirs(detection_results_dir(self.output_dir), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, "tracking_gifs"), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, "masks"), exist_ok=True)
 
@@ -3516,10 +3526,11 @@ class MainWindow(QMainWindow):
         self.processed_videos = 0
         
         timestamp = datetime.now().strftime("%m%d%Y_%H%M%S")
-        self.current_output_dir = os.path.join(get_results_dir(), timestamp)
+        store = experiment_store()
+        self.current_output_dir = str(store.experiment_dir(timestamp))
         os.makedirs(self.current_output_dir, exist_ok=True)
         video_names = [os.path.basename(v) for v in self.video_queue]
-        write_experiment_note(Path(self.current_output_dir), default_experiment_note(video_names))
+        store.write_note(timestamp, default_experiment_note(video_names))
         
         # Validate resolution before processing
         if self.video_queue:
@@ -4079,14 +4090,14 @@ class MainWindow(QMainWindow):
 
     def _load_tracks_from_experiment_dir(self, experiment_dir):
         """Rebuild ``self.tracks`` from detection_results CSVs (enough for sort/count)."""
-        det_dir = Path(experiment_dir) / "detection_results"
+        store, experiment = ExperimentStore.for_dir(experiment_dir)
         loaded = {}
-        if not det_dir.is_dir():
+        if not store.detection_dir(experiment).is_dir():
             self.tracks = {}
             return
-        for csv_path in sorted(det_dir.glob("*.csv")):
+        for csv_path in store.list_detection_csvs(experiment):
             try:
-                df = pd.read_csv(csv_path)
+                df = store.read_csv(csv_path)
             except Exception as e:
                 logger.error(f"Error reading sample CSV {csv_path}: {e}")
                 continue
@@ -4347,75 +4358,12 @@ class MainWindow(QMainWindow):
         # Detach files from player 
         self.frame_player.clear_frame()
 
-        exp_dir = Path(get_results_dir()) / experiment
-
-        # Remove images from bounding_boxes, frames, masks, tracking_gifs
-        folders = ["bounding_boxes", "frames", "masks", "tracking_gifs"]
-
-        # Check if this is the last track in the experiment
-        det_dir = exp_dir / "detection_results"
-        total_tracks = 0
-        count_reliable = True
-        if det_dir.exists():
-            for csv_file in det_dir.glob("*.csv"):
-                try:
-                    df = pd.read_csv(csv_file)
-                    total_tracks += len(df)
-                except Exception as e:
-                    # A CSV we can't read (corrupt / locked) means the count is a
-                    # lower bound. Deleting the whole experiment on an undercount
-                    # would wipe other videos' results, so mark the count untrusted
-                    # and fall through to per-track deletion instead.
-                    logger.warning(f"Could not read {csv_file} while counting tracks; "
-                                   f"will not delete whole experiment: {e}")
-                    count_reliable = False
-
-        # Only wipe the entire experiment when we're certain the track being deleted
-        # is genuinely the last one across every video in it.
-        if count_reliable and total_tracks == 1:
-            try:
-                shutil.rmtree(exp_dir)
-                logger.info(f"Deleted experiment directory: {exp_dir}")
-                self.sort_tracks()
-                self.setup_review_dropdown()
-                self.render_historical_experiments()
-                return
-            except Exception as e:
-                logger.error(f"Error deleting experiment directory {exp_dir}: {e}")
-
-        # Delete track-specific files
-        deleted_files = 0
-        for folder in folders:
-            folder_path = exp_dir / folder
-            pattern = f"{Path(csv_name).stem}_{track_id}.*"
-            for file in folder_path.glob(pattern):
-                try:
-                    file.unlink()
-                    deleted_files += 1
-                except Exception as e:
-                    logger.error(f"Error deleting {file}: {e}")
-        logger.info(f"Deleted track {track_id} from {csv_name} ({deleted_files} files removed)")
-
-        # Remove row from CSV in detection_results
-        csv_path = det_dir / csv_name
-        if csv_path.exists():
-            # Keep the deleted row (review_status 'deleted') so the upload still tells
-            # training this track was rejected by a reviewer. Its shark_frames stay too.
-            try:
-                rs.archive_deleted_track(exp_dir, csv_name, track_id)
-            except Exception as e:
-                logger.error(f"Could not record deleted track {track_id} from {csv_name}: {e}")
-            try:
-                df = pd.read_csv(csv_path)
-                if len(df) == 1:
-                    logger.info(f"Removing last detection for video. Deleting CSV")
-                    csv_path.unlink()
-                else:
-                    df = df[df['Track Id'].astype(int) != int(track_id)]
-                    df.to_csv(csv_path, index=False)
-                    logger.info(f"Removed track {track_id} from {csv_path}")
-            except Exception as e:
-                logger.error(f"Error updating CSV {csv_path}: {e}")
+        if experiment_store().delete_track(experiment, csv_name, track_id):
+            # That was the experiment's last track: its whole folder is gone.
+            self.sort_tracks()
+            self.setup_review_dropdown()
+            self.render_historical_experiments()
+            return
 
         # Remove from in-memory tracks and update detection list
         for video_name in list(self.tracks.keys()):
@@ -5281,7 +5229,7 @@ class MainWindow(QMainWindow):
         video_basename = self.historical_items.item(row, 1).text()
         track_id = self.historical_items.item(row, 2).text()
         frame_path = (
-            Path(get_results_dir()) / experiment / "frames"
+            experiment_store().subdir(experiment, "frames")
             / f"{video_basename}_{track_id}.jpg"
         )
         return str(frame_path) if frame_path.exists() else None
@@ -5300,22 +5248,7 @@ class MainWindow(QMainWindow):
             if not meta:
                 return (None, None)
             experiment, _video_name, csv_name, track_id = meta
-            csv_path = Path(get_results_dir()) / experiment / "detection_results" / csv_name
-            if not csv_path.exists():
-                return (None, None)
-            df = pd.read_csv(csv_path)
-            m = df["Track Id"].astype(int) == int(track_id)
-            if not m.any():
-                return (None, None)
-            rowdata = df[m].iloc[0]
-            drone = rowdata["Drone"] if "Drone" in df.columns else None
-            alt = rowdata["Altitude"] if "Altitude" in df.columns else None
-            drone = str(drone) if not _csv_value_is_empty(drone) else None
-            try:
-                alt = float(alt) if not _csv_value_is_empty(alt) else None
-            except (TypeError, ValueError):
-                alt = None
-            return (drone, alt)
+            return experiment_store().track_drone_altitude(experiment, csv_name, track_id)
         except Exception:
             return (None, None)
 
@@ -5416,33 +5349,9 @@ class MainWindow(QMainWindow):
             return
 
         experiment, _video_name, csv_name, track_id = meta
-        csv_path = Path(get_results_dir()) / experiment / "detection_results" / csv_name
         try:
-            if not csv_path.exists():
-                raise FileNotFoundError(f"CSV not found: {csv_path}")
-
-            df = pd.read_csv(csv_path)
-            # An all-blank column reads back as float64 (all-NaN), and pandas then rejects a
-            # "" write into it ("Invalid value '' for dtype 'float64'"). Coerce the columns we
-            # touch to object dtype so both blanks and floats are accepted.
-            for col in ("manual_length_px", "manual_length_ft", "Length (ft)"):
-                if col not in df.columns:
-                    df[col] = ""
-                df[col] = df[col].astype(object)
-
-            mask = df["Track Id"].astype(int) == int(track_id)
-            if not mask.any():
-                raise ValueError(f"Track {track_id} not found in {csv_path}")
-
-            df.loc[mask, "manual_length_px"] = length_px
-            df.loc[mask, "manual_length_ft"] = length_ft if length_ft is not None else ""
-            # Re-resolve the canonical 'Length (ft)' with precedence manual > SAM, so every
-            # CSV consumer gets the human's correction without reimplementing the fallback.
-            if length_ft is not None:
-                df.loc[mask, "Length (ft)"] = length_ft
-            elif "Highest Confidence Length" in df.columns:
-                df.loc[mask, "Length (ft)"] = df.loc[mask, "Highest Confidence Length"]
-            df.to_csv(csv_path, index=False)
+            experiment_store().set_manual_length(experiment, csv_name, track_id,
+                                                 length_px, length_ft)
 
             if length_ft is not None:
                 length_item = self.historical_items.item(row, 5)
@@ -5541,7 +5450,8 @@ class MainWindow(QMainWindow):
         experiment = format_experiment_date(self.historical_items.item(row, 0).text(), to_human=False)  # first column
         video_basename = self.historical_items.item(row, 1).text()  # second column
         track_id = self.historical_items.item(row, 2).text()  # third column
-        gif_dir = Path(get_results_dir()) / experiment / "tracking_gifs"
+        store = experiment_store()
+        gif_dir = store.subdir(experiment, "tracking_gifs")
         
         # Try MP4 first (new format), then fall back to GIF (legacy format)
         mp4_name = f"{video_basename}_{track_id}.mp4"
@@ -5549,7 +5459,7 @@ class MainWindow(QMainWindow):
         gif_name = f"{video_basename}_{track_id}.gif"
         gif_path = gif_dir / gif_name
         
-        frames_dir = Path(get_results_dir()) / experiment / "shark_frames"
+        frames_dir = store.subdir(experiment, "shark_frames")
 
         if mp4_path.exists():
             # self.toggle_display_mode_button.setIcon(QIcon(resource_path("assets/images/MdiSharkFin.svg")))
@@ -5778,14 +5688,13 @@ class MainWindow(QMainWindow):
         self.current_experiment = experiment_folder
         exp_date = format_experiment_date(self.current_experiment, to_human=True)
 
-        experiments_root = get_results_dir()
+        store = experiment_store()
         labels = ['Experiment', 'Video', 'ID', 'Time', 'Confidence', 'Length', 'Label', '']
 
         try:
             # newest-first
-            exp_dir = Path(experiments_root) / self.current_experiment
-            det_dir = exp_dir / "detection_results"
-            gif_dir = exp_dir / "tracking_gifs"
+            det_dir = store.detection_dir(self.current_experiment)
+            gif_dir = store.subdir(self.current_experiment, "tracking_gifs")
 
             if not (det_dir.exists() and gif_dir.exists()):
                 logger.error("Error")
@@ -5793,12 +5702,10 @@ class MainWindow(QMainWindow):
             # each CSV can contain multiple tracks (rows) → iterate rows!
             # Rows are collected first, then ordered and inserted (see _review_order).
             review_rows = []
-            for csv_name in sorted(os.listdir(det_dir)):
-                if not csv_name.lower().endswith(".csv"):
-                    continue
-                csv_path = det_dir / csv_name
+            for csv_path in store.list_detection_csvs(self.current_experiment):
+                csv_name = csv_path.name
                 try:
-                    df = pd.read_csv(csv_path)
+                    df = store.read_csv(csv_path)
                 except Exception as e:
                     logger.error(f"Error reading {csv_path}: {e}")
                     continue
@@ -5893,24 +5800,18 @@ class MainWindow(QMainWindow):
             self.show_historical_gif()
 
     def setup_review_dropdown(self, select_experiment=None, select_newest=False):
-        experiments_root = get_results_dir()
+        store = experiment_store()
         preserve_folder = None
         if not select_newest and select_experiment is None:
             preserve_folder = self.review_dropdown.currentData(Qt.ItemDataRole.UserRole)
 
         self.review_dropdown.blockSignals(True)
         self.review_dropdown.clear()
-        for experiment in sorted(os.listdir(experiments_root), reverse=True):
-            if validate_experiment_date(experiment):
-                exp_dir = Path(experiments_root) / experiment
-                if not validate_experiment_folder(exp_dir):
-                    continue
-                exp_disp = build_experiment_display_name(experiment, exp_dir)
-                self.review_dropdown.addItem(exp_disp, experiment)
-                idx = self.review_dropdown.count() - 1
-                self.review_dropdown.setItemData(idx, exp_disp, Qt.ItemDataRole.ToolTipRole)
-            else:
-                continue
+        for experiment in store.list_experiments():
+            exp_disp = store.display_name(experiment)
+            self.review_dropdown.addItem(exp_disp, experiment)
+            idx = self.review_dropdown.count() - 1
+            self.review_dropdown.setItemData(idx, exp_disp, Qt.ItemDataRole.ToolTipRole)
 
         if select_experiment is not None:
             idx = self.review_dropdown.findData(select_experiment, Qt.ItemDataRole.UserRole)
@@ -5934,8 +5835,7 @@ class MainWindow(QMainWindow):
         experiment_folder = self.review_dropdown.itemData(index, Qt.ItemDataRole.UserRole)
         if not experiment_folder:
             return
-        exp_dir = Path(get_results_dir()) / experiment_folder
-        exp_disp = build_experiment_display_name(experiment_folder, exp_dir)
+        exp_disp = experiment_store().display_name(experiment_folder)
         self.review_dropdown.setItemText(index, exp_disp)
         self.review_dropdown.setItemData(index, exp_disp, Qt.ItemDataRole.ToolTipRole)
         if index == self.review_dropdown.currentIndex():
@@ -6000,7 +5900,7 @@ class MainWindow(QMainWindow):
             folder = getattr(self, "current_experiment", None)
         if not folder:
             return None
-        return Path(get_results_dir()) / folder
+        return experiment_store().experiment_dir(folder)
 
     def toggle_dropdown_display(self):
         self.review_select_widget.setVisible(self.reviewing_history and not self.confirming_detections)
@@ -6290,6 +6190,7 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.No:
                 return False
         
+        store = experiment_store()
         failures = []
         updated_files = set()
         experiments_with_changes = set()
@@ -6300,38 +6201,23 @@ class MainWindow(QMainWindow):
                 self.delete_track(experiment, csv_name, track_id)
                 del self.historical_label_changes[key]
                 # A deletion changes the CSV too, so it must reach the auto-upload.
-                experiments_with_changes.add(Path(get_results_dir()) / experiment)
+                experiments_with_changes.add(store.experiment_dir(experiment))
                 continue
             try:
-                exp_dir = Path(get_results_dir()) / experiment / "detection_results"
-                csv_path = exp_dir / csv_name
-                if not csv_path.exists():
+                outcome, csv_path = store.set_track_label(experiment, csv_name, track_id, new_label)
+                if outcome == LABEL_MISSING_CSV:
                     failures.append(f"Missing CSV: {csv_path}")
                     continue
-
-                # Load, edit, save
-                df = pd.read_csv(csv_path)
-                if 'Track Id' not in df.columns or 'Label' not in df.columns:
+                if outcome == LABEL_MISSING_COLUMNS:
                     failures.append(f"CSV missing columns in {csv_path}")
                     continue
-
-                # Update all rows matching this track id (normally one)
-                mask = df['Track Id'].astype(int) == int(track_id)
-                if mask.any():
-                    # Record the human decision: a new label is 'relabelled'; choosing
-                    # the label already saved counts as a confirmation.
-                    old_label = df.loc[mask, 'Label'].iloc[0]
-                    df['Label'] = df['Label'].astype(object)
-                    rs.mark_rows(df, mask, rs.status_after_label_change(old_label, new_label))
-                    df.loc[mask, 'Label'] = new_label
-                    # Persist
-                    df.to_csv(csv_path, index=False)
+                if outcome == LABEL_TRACK_NOT_FOUND:
+                    failures.append(f"Track {track_id} not found in {csv_path}")
+                else:
                     updated_files.add(str(csv_path))
                     # Remove from pending
                     del self.historical_label_changes[key]
-                else:
-                    failures.append(f"Track {track_id} not found in {csv_path}")
-                experiments_with_changes.add(Path(get_results_dir()) / experiment)
+                experiments_with_changes.add(store.experiment_dir(experiment))
             except Exception as e:
                 failures.append(f"{csv_name} (Track {track_id}): {e}")
         
@@ -6339,9 +6225,9 @@ class MainWindow(QMainWindow):
         # experiment's unreviewed tracks 'confirmed' (low-confidence ones stay unreviewed
         # until a reviewer picks a label; see rs.status_on_confirm_all).
         if confirm_always and getattr(self, "current_experiment", None):
-            exp_root = Path(get_results_dir()) / self.current_experiment
+            exp_root = store.experiment_dir(self.current_experiment)
             try:
-                confirmed = rs.confirm_unreviewed_tracks(exp_root)
+                confirmed = store.confirm_unreviewed_tracks(self.current_experiment)
                 if confirmed:
                     experiments_with_changes.add(exp_root)
             except Exception as e:
@@ -7234,7 +7120,7 @@ class HeadlessVideoProcessor(VideoProcessingWorker):
 
         os.makedirs(os.path.join(self.output_dir, 'frames'), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, 'false_positives'), exist_ok=True)
-        os.makedirs(os.path.join(self.output_dir, 'detection_results'), exist_ok=True)
+        os.makedirs(detection_results_dir(self.output_dir), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, "tracking_gifs"), exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, "masks"), exist_ok=True)
 
