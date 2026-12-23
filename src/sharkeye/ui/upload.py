@@ -1,13 +1,16 @@
-"""Background experiment upload with its progress and summary dialogs."""
+"""Background experiment upload with its progress and summary dialogs.
+
+The upload itself is ``sharkeye.services.upload.upload_batch`` (no Qt, no widgets);
+``UploadJob`` runs it on a daemon thread and ``start_background_upload`` owns the dialogs."""
 import os
 import threading
 from pathlib import Path
 
 from PyQt6.QtWidgets import (QApplication, QVBoxLayout, QPushButton, QLabel, QMessageBox, QDialog)
-from PyQt6.QtCore import pyqtSignal, QObject
+from PyQt6.QtCore import pyqtSignal, QObject, Qt
 
 from log_config import get_logger
-from sharkeye.services.upload import UPLOAD_API_URL, upload_experiment
+from sharkeye.services.upload import UPLOAD_API_URL, upload_batch
 
 # Same logger name as before the move, so log lines read exactly as they did.
 logger = get_logger("sharkeye.app")
@@ -23,7 +26,8 @@ class UploadJob(QObject):
 
     A daemon thread rather than a QThread so quitting mid-upload cannot abort the
     process ("QThread destroyed while running"); the state file marks it for retry.
-    Signals are queued to the GUI thread, so slots may touch widgets."""
+    The signals are emitted from that thread: connect them with QueuedConnection
+    (start_background_upload does) so slots run on the GUI thread and may touch widgets."""
     status_changed = pyqtSignal(str)
     upload_finished = pyqtSignal(dict)  # {experiment_dir: (success, message)}
 
@@ -37,12 +41,9 @@ class UploadJob(QObject):
         threading.Thread(target=self._run, name="sharkeye-upload", daemon=True).start()
 
     def _run(self):
-        results = {}
-        for exp in self.experiment_dirs:
-            results[exp] = upload_experiment(self.api_url, exp, status_cb=self.status_changed.emit,
-                                             skip_if_unchanged=self.skip_if_unchanged)
-        ok = sum(1 for success, _ in results.values() if success)
-        logger.info(f"[upload] batch complete: {ok} succeeded, {len(results) - ok} failed")
+        results = upload_batch(self.api_url, self.experiment_dirs,
+                               status_cb=self.status_changed.emit,
+                               skip_if_unchanged=self.skip_if_unchanged)
         self.upload_finished.emit(results)
 
 
@@ -96,7 +97,7 @@ def start_background_upload(parent, experiment_dirs, api_url=UPLOAD_API_URL, ski
                         + "\n".join(f"{Path(exp).name}: {msg}" for exp, msg in failed.items()))
         box.exec()
 
-    job.status_changed.connect(_on_status)
-    job.upload_finished.connect(_on_done)
+    job.status_changed.connect(_on_status, Qt.ConnectionType.QueuedConnection)
+    job.upload_finished.connect(_on_done, Qt.ConnectionType.QueuedConnection)
     job.start()
     return job

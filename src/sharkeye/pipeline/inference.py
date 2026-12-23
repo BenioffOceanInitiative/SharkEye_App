@@ -204,7 +204,6 @@ def run_video(video_path, model, *, output_dir, drone_type, altitude, drone_sett
         sampler = iter_sampled_frames(cap)
     had_detection = None
     sampling_stats = {}
-    cancelled = False
     try:
         while True:
             _t_decode = time.perf_counter()

@@ -1,7 +1,8 @@
 """Experiment upload to the Cloud Function: label refresh, zip, upload state and the
 retrying POST (moved verbatim from sharkeye_app.py).
 
-No Qt: ``UploadJob`` and ``start_background_upload`` (thread + dialogs) stay in the GUI.
+No Qt and no widgets: ``upload_batch`` is the blocking batch; ``sharkeye.ui.upload`` runs it
+on a background thread (``UploadJob``) and shows the progress and summary dialogs.
 """
 import hashlib
 import json
@@ -309,3 +310,18 @@ def upload_experiment(api_url, experiment_dir, status_cb=None, skip_if_unchanged
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def upload_batch(api_url, experiment_dirs, status_cb=None, skip_if_unchanged=False,
+                 upload=upload_experiment):
+    """Upload experiments one after another (blocking; run it off the GUI thread).
+
+    Returns {experiment_dir: (success, message)}. ``upload`` is ``upload_experiment``
+    or a stand-in with its signature, for tests."""
+    results = {}
+    for exp in experiment_dirs:
+        results[exp] = upload(api_url, exp, status_cb=status_cb,
+                              skip_if_unchanged=skip_if_unchanged)
+    ok = sum(1 for success, _ in results.values() if success)
+    logger.info(f"[upload] batch complete: {ok} succeeded, {len(results) - ok} failed")
+    return results

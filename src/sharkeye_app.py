@@ -41,11 +41,7 @@ from utility import (
     get_results_dir,
     select_torch_device,
     get_device_choice,
-    get_writable_docs_dir,
     resolve_help_guide_path,
-    read_local_doc_version,
-    write_local_doc_version,
-    local_help_docs_present,
     GPU_LOCK,
 )
 from log_config import get_logger, install_crash_handlers
@@ -63,7 +59,6 @@ from tutorial import (
 )
 import signal
 import json
-import requests
 import zipfile
 import shutil
 import tempfile
@@ -250,6 +245,10 @@ from sharkeye.ui.settings.pages import (ConfidencePage, PlaybackSettingsPage, Pr
                                         PREVIEW_RENDER_HEIGHT, PREVIEW_DISPLAY_WIDTH,
                                         PREVIEW_DISPLAY_HEIGHT)
 from sharkeye.ui.upload import _ACTIVE_UPLOAD_JOBS, UploadJob, start_background_upload
+# Services off the GUI thread (refactor step 7): Qt-free calls run by BackgroundTask;
+# QThreads are stopped with a bounded wait (retire_thread), never an unbounded wait().
+from sharkeye.services.updates import check_version, sync_help_docs as _sync_help_docs
+from sharkeye.ui.background import BackgroundTask, retire_thread
 from sharkeye.ui.frame_player import FramePlayer
 
 
@@ -1115,9 +1114,12 @@ class MainWindow(QMainWindow):
         if not os_key or not commit:
             return
 
-        self.version_check_thread = VersionCheckThread(UPDATE_ENDPOINT, os_key, commit)
-        self.version_check_thread.check_finished.connect(self.on_version_check_finished)
-        self.version_check_thread.start()
+        # Off the GUI thread so a slow/unreachable network never delays app launch.
+        self.version_check_task = BackgroundTask(
+            lambda: check_version(UPDATE_ENDPOINT, os_key, commit), name="sharkeye-version-check")
+        self.version_check_task.start(
+            lambda update_available: self.on_version_check_finished(bool(update_available), os_key, ""),
+            lambda error: self.on_version_check_finished(False, os_key, error))
 
     def on_version_check_finished(self, update_available, os_key, error):
         if error:
@@ -1173,7 +1175,9 @@ class MainWindow(QMainWindow):
         self.postproc_pool.setMaxThreadCount(1)
         # Segmentation / post-processing progress (see PostProcessJob._emit).
         self._postproc_signals = PostProcessSignals(self)
-        self._postproc_signals.progress.connect(self.on_postproc_progress)
+        # Emitted from the post-process pool's threads.
+        self._postproc_signals.progress.connect(self.on_postproc_progress,
+                                                Qt.ConnectionType.QueuedConnection)
         self._seg_latest = None          # newest progress dict not yet shown
         self._seg_apply_pending = False  # a throttled apply is scheduled
         self._seg_last_apply = 0.0
@@ -1229,9 +1233,11 @@ class MainWindow(QMainWindow):
 
     def sync_help_docs(self):
         """Kick off a background help-docs sync against the Cloud Function on startup."""
-        self.docs_sync_thread = DocsSyncThread(UPDATE_ENDPOINT)
-        self.docs_sync_thread.sync_finished.connect(self.on_docs_sync_finished)
-        self.docs_sync_thread.start()
+        self.docs_sync_task = BackgroundTask(lambda: _sync_help_docs(UPDATE_ENDPOINT),
+                                             name="sharkeye-docs-sync")
+        self.docs_sync_task.start(
+            lambda updated: self.on_docs_sync_finished(bool(updated), ""),
+            lambda error: self.on_docs_sync_finished(False, error))
 
     def on_docs_sync_finished(self, updated, error):
         if error:
@@ -1292,21 +1298,20 @@ class MainWindow(QMainWindow):
         # is replaced; a QThread collected while running aborts the process.
         old = getattr(self, "_model_thread", None)
         if old is not None:
-            try:
-                old.quit()
-                old.wait()
-            except RuntimeError:
-                pass  # already deleted via deleteLater
+            # Bounded; a thread still running is kept referenced until it finishes.
+            # Its finished signal already calls deleteLater.
+            retire_thread(old, getattr(self, "_model_loader", None), delete=False)
         self._model_loading = True
         self._model_thread = QThread()
         self._model_loader = ModelLoader()
         self._model_loader.moveToThread(self._model_thread)
         self._model_thread.started.connect(self._model_loader.run)
-        self._model_loader.status.connect(self._on_model_status)
-        self._model_loader.device_chosen.connect(self._on_device_chosen)
-        self._model_loader.progress.connect(self._on_model_download_progress)
-        self._model_loader.finished.connect(self._on_models_ready)
-        self._model_loader.failed.connect(self._on_model_load_failed)
+        queued = Qt.ConnectionType.QueuedConnection  # emitted on the loader thread
+        self._model_loader.status.connect(self._on_model_status, queued)
+        self._model_loader.device_chosen.connect(self._on_device_chosen, queued)
+        self._model_loader.progress.connect(self._on_model_download_progress, queued)
+        self._model_loader.finished.connect(self._on_models_ready, queued)
+        self._model_loader.failed.connect(self._on_model_load_failed, queued)
         for sig in (self._model_loader.finished, self._model_loader.failed):
             sig.connect(self._model_thread.quit)
             sig.connect(self._model_loader.deleteLater)
@@ -1955,12 +1960,15 @@ class MainWindow(QMainWindow):
         os.makedirs(os.path.join(self.current_output_dir, 'frames'), exist_ok=True)
         os.makedirs(self.false_positives_dir, exist_ok=True)
 
-    def cleanup_previous_processing(self):
+    def _retire_processing_thread(self):
+        """Stop the (idle) processing thread with a bounded wait; the worker's run() has
+        already returned when this is called."""
         if self.processing_thread:
-            self.processing_thread.quit()
-            self.processing_thread.wait()
-            self.processing_thread.deleteLater()
+            retire_thread(self.processing_thread, self.processing_worker)
             self.processing_thread = None
+
+    def cleanup_previous_processing(self):
+        self._retire_processing_thread()
         if self.processing_worker:
             self.processing_worker.deleteLater()
             self.processing_worker = None
@@ -2129,12 +2137,8 @@ class MainWindow(QMainWindow):
     def _finish_cancel(self):
         """Tear down after the worker has stopped (or when none was running)."""
         self._worker_active = False
-        if self.processing_thread:
-            # The worker's run() has returned, so this only stops the idle event loop.
-            self.processing_thread.quit()
-            self.processing_thread.wait()
-            self.processing_thread.deleteLater()
-            self.processing_thread = None
+        # The worker's run() has returned, so this only stops the idle event loop.
+        self._retire_processing_thread()
         if self.processing_worker:
             self.processing_worker.deleteLater()
             self.processing_worker = None
@@ -4328,11 +4332,7 @@ class MainWindow(QMainWindow):
             # Stop a weight download (its .part file is removed) and let the loader
             # thread end before Qt tears it down.
             self._model_loader.cancel.set()
-            try:
-                self._model_thread.quit()
-                self._model_thread.wait(3000)
-            except RuntimeError:
-                pass  # thread object already deleted
+            retire_thread(self._model_thread, self._model_loader, timeout_ms=3000, delete=False)
         release_sam_model()
         # Clean up generated files and folders
         if self.cleanup_trees:
@@ -4345,10 +4345,9 @@ class MainWindow(QMainWindow):
                     logger.error(f"Error cleaning up output directory: {str(e)}")
             
         self._save_window_state()
-        # Ensure threads are properly closed
+        # Ensure threads are properly closed (bounded wait; nothing is processing here)
         if self.processing_thread:
-            self.processing_thread.quit()
-            self.processing_thread.wait()
+            retire_thread(self.processing_thread, self.processing_worker, delete=False)
         event.accept()
 
     def update_video_order(self):
@@ -4607,108 +4606,6 @@ class MainWindow(QMainWindow):
             self._screen_hooked = True
             handle.screenChanged.connect(lambda _screen: self._refresh_logo())
         self._refresh_logo()
-
-
-class VersionCheckThread(QThread):
-    """Ask the Cloud Function whether the running build is the latest for its OS.
-
-    Runs off the UI thread so a slow/unreachable network never delays app launch.
-    The endpoint returns a JSON boolean: true == up to date, false == update available.
-    """
-    # (update_available, os_key, error_message)
-    check_finished = pyqtSignal(bool, str, str)
-
-    def __init__(self, endpoint, os_key, commit):
-        super().__init__()
-        self.endpoint = endpoint
-        self.os_key = os_key
-        self.commit = commit
-
-    def run(self):
-        try:
-            response = requests.get(
-                self.endpoint,
-                params={
-                    "request": "check_version",
-                    "user_os": self.os_key,
-                    "latest_commit": self.commit,
-                },
-                timeout=10,
-            )
-            response.raise_for_status()
-            up_to_date = bool(response.json())
-            self.check_finished.emit(not up_to_date, self.os_key, "")
-        except Exception as e:
-            self.check_finished.emit(False, self.os_key, str(e))
-
-
-class DocsSyncThread(QThread):
-    """Compare local help-docs version to the cloud and download updates in-app.
-
-    Never opens a browser. Failures are reported via sync_finished so the UI can
-    log them without blocking launch.
-    """
-    # (updated, error_message)
-    sync_finished = pyqtSignal(bool, str)
-
-    def __init__(self, endpoint):
-        super().__init__()
-        self.endpoint = endpoint
-
-    def run(self):
-        try:
-            docs_dir = get_writable_docs_dir()
-            docs_present = local_help_docs_present(docs_dir)
-
-            if docs_present:
-                params = {
-                    "request": "check_docs",
-                    "doc_version": read_local_doc_version(docs_dir),
-                }
-            else:
-                # Missing guide/images: fetch latest without a version compare.
-                params = {"request": "request_latest"}
-
-            response = requests.get(self.endpoint, params=params, timeout=15)
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise ValueError("Unexpected check_docs response shape")
-
-            if payload.get("up_to_date", False):
-                self.sync_finished.emit(False, "")
-                return
-
-            files = payload.get("files") or {}
-            latest_version = payload.get("doc_version")
-            if not files or latest_version is None:
-                raise ValueError("check_docs response missing files or doc_version")
-
-            for relative_name, signed_url in files.items():
-                # Reject path traversal from unexpected blob keys.
-                relative_name = relative_name.replace("\\", "/").lstrip("/")
-                if ".." in relative_name.split("/"):
-                    raise ValueError(f"Invalid docs path: {relative_name}")
-
-                dest_path = os.path.join(docs_dir, *relative_name.split("/"))
-                parent = os.path.dirname(dest_path)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-
-                file_response = requests.get(signed_url, timeout=60)
-                file_response.raise_for_status()
-
-                # Write via temp file then replace so partial downloads don't corrupt.
-                tmp_path = dest_path + ".tmp"
-                with open(tmp_path, "wb") as f:
-                    f.write(file_response.content)
-                os.replace(tmp_path, dest_path)
-
-            # Only bump the stamp after every file lands so a failed sync retries.
-            write_local_doc_version(int(latest_version), docs_dir=docs_dir)
-            self.sync_finished.emit(True, "")
-        except Exception as e:
-            self.sync_finished.emit(False, str(e))
 
 
 def signal_handler(signum, frame):
