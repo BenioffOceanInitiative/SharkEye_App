@@ -233,23 +233,21 @@ class ExperimentFolderTests(unittest.TestCase):
             def is_significant_track(self, track):
                 return track["sig"]
 
-        ns = _lift(["save_detections_csv"],
+        ns = _lift(["write_detections_csv"],
                    {"csv": csv, "os": os, "np": np, "Path": Path, "rs": rs,
                     "CustomTracker": _Tracker, "MODEL_PATH": str(self.exp / "nope.pt"),
                     "get_build_info": lambda: {"os": "macOS", "commit": "abcdef0123456789"},
                     "logger": logging.getLogger("test")})
-
-        class _Worker:
-            video_path = "/videos/DJI_0001.MP4"
-            flight_location, drone_type, altitude = "Beach", "Air 2S", 40
 
         def track(sig, conf):
             return {"sig": sig, "longest_length": 5.0, "best_timestamp": 1, "longest_timestamp": 2,
                     "confidences": [conf], "best_length": 4.0, "longest_conf": conf}
 
         self.det.mkdir(parents=True)
-        ns["save_detections_csv"](_Worker(), {1: track(True, 0.9), 2: track(False, 0.2)},
-                                  str(self.det), tracker=_Tracker())
+        ns["write_detections_csv"]({1: track(True, 0.9), 2: track(False, 0.2)},
+                                   str(self.det), tracker=_Tracker(),
+                                   video_path="/videos/DJI_0001.MP4", flight_location="Beach",
+                                   drone_type="Air 2S", altitude=40)
         out = _read_csv(self.det / "DJI_0001.MP4.csv")
         self.assertEqual(list(out[0].keys())[:len(LEGACY_HEADER)], LEGACY_HEADER)
         self.assertEqual([(r["Label"], r["model_label"], r["review_status"]) for r in out],

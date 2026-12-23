@@ -40,6 +40,7 @@ from utility import (
     read_local_doc_version,
     write_local_doc_version,
     local_help_docs_present,
+    GPU_LOCK,
 )
 from log_config import get_logger, install_crash_handlers
 
@@ -1721,8 +1722,11 @@ def encode_track_clips(payload, output_dir, video_name, annotation_color,
                     continue
 
                 if writer is None:
+                    # Box coords are in SOURCE pixels; the buffered frames may already
+                    # be downscaled (tracking.TRACK_BUFFER_MAX_W), so prefer the
+                    # recorded source size over the frame's own shape.
                     oh, ow = frame.shape[:2]
-                    orig_size = (ow, oh)
+                    orig_size = tuple(track.get('source_size') or (ow, oh))
                     # The clip + per-frame JPGs are written at <=1080p: the review player
                     # decodes the whole clip on the UI thread (5.3K was slow to load) and
                     # the uploader downscales to 1080p anyway. Writing full 5.3K here was
@@ -1838,6 +1842,7 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
                 frames = track.get("frames")
                 if positions is None or frames is None:
                     continue
+                source_size = track.get("source_size")
 
                 for frame_idx, (pos, frame) in enumerate(zip(positions, frames)):
                     x, y, w, h = pos
@@ -1847,6 +1852,11 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
                         height, width = frame.shape[:2]
                     except Exception:
                         continue
+                    # Positions are in source pixels; the buffered frame may be a
+                    # downscaled copy. Map the box onto the frame actually written.
+                    if source_size and tuple(source_size) != (width, height):
+                        sx, sy = width / source_size[0], height / source_size[1]
+                        x, y, w, h = x * sx, y * sy, w * sx, h * sy
 
                     x_min = max(0, int(x - w / 2))
                     y_min = max(0, int(y - h / 2))
@@ -1911,14 +1921,66 @@ def export_training_frames_locally(payload, video_stem, annotation_format="yolo"
         logger.error(f"Training frame export failed: {e}")
 
 
+def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight_location,
+                         drone_type, altitude):
+    csv_path = os.path.join(output_dir, f'{Path(video_path).name}.csv')
+    with open(csv_path, 'w', newline='') as csvfile:
+        # 'Length (ft)' is the canonical length every downstream consumer should read:
+        # it resolves the precedence manual > SAM at write time (SAM here; the review
+        # editor overwrites it with the manual value when a human draws a line). The other
+        # length columns are provenance/diagnostics: 'Highest Confidence Length' is the SAM
+        # mask measurement; 'Longest Length' is now the bbox estimate at the best-confidence
+        # frame (a coarse cross-check), not the old outlier-prone max over every frame.
+        fieldnames = ['video_name', 'Flight Location', 'Drone', 'Altitude', 'Track Id', 'Length (ft)',
+                    'Highest Conf Timestamp',
+                    'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
+                    'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
+                    'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length', 'Label',
+                    'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
+        csv_writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        # Provenance: which detector weights and which app build produced these rows.
+        model_version = rs.model_version_string(MODEL_PATH)
+        app_version = rs.app_version_string(get_build_info())
+        csv_writer.writeheader()
+
+        for track_id, track in tracks.items():
+            meets_thresholds = tracker.is_significant_track(track) if tracker else True
+
+            csv_writer.writerow({
+                'video_name': video_path,
+                'Flight Location': flight_location,
+                'Drone': drone_type,        # persisted so the review editor auto-resolves FOV
+                'Altitude': altitude,
+                'Track Id': track_id,
+                'Length (ft)': track['longest_length'],   # canonical: SAM now, manual overrides in review
+                'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
+                'Longest Length Timestamp': CustomTracker._format_timestamp(track['longest_timestamp']),
+                'Highest Confidence': max(track['confidences']),
+                'Average Confidence': np.mean(track['confidences']),
+                'Lowest Confidence': min(track['confidences']),
+                'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
+                'Highest Confidence Length': track['longest_length'], # SAM mask measurement
+                'Number of Detections': len(track['confidences']),
+                'Meets Thresholds': meets_thresholds,
+                'Confidence of Longest Length': track['longest_conf'],
+                'manual_length_px': '',
+                'manual_length_ft': '',
+                # 'Label' + review columns: sub-threshold tracks are kept but labelled
+                # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
+                **rs.new_track_fields(meets_thresholds, model_version, app_version),
+            })
+        logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
+
+
 class PostProcessJob(QRunnable):
     """Runs the per-video CPU/IO post-processing (training-frame export + MP4 clip
     encoding) on a background thread pool so the next video's inference isn't blocked."""
 
     def __init__(self, payload, output_dir, video_name, annotation_color,
-                 box_thickness, text_thickness, text_scale):
+                 box_thickness, text_thickness, text_scale, seg_ctx=None):
         super().__init__()
         self.payload = payload
+        self.seg_ctx = seg_ctx
         self.output_dir = output_dir
         self.video_name = video_name
         self.annotation_color = annotation_color
@@ -1929,6 +1991,9 @@ class PostProcessJob(QRunnable):
     def run(self):
         video_stem = Path(self.video_name).stem
         t_export = t_clip = -1.0
+        t_seg = t_csv = 0.0
+        if self.seg_ctx is not None:
+            t_seg, t_csv = self._segment_and_write_csv()
         try:
             t0 = time.perf_counter()
             export_training_frames_locally(self.payload, video_stem, annotation_format="yolo")
@@ -1943,7 +2008,41 @@ class PostProcessJob(QRunnable):
             t_clip = time.perf_counter() - t0
         except Exception as e:
             logger.error(f"Async clip encoding failed: {e}")
-        logger.info(f"[timing] {self.video_name}: (background) export={t_export:.2f}s clip={t_clip:.2f}s")
+        logger.info(f"[timing] {self.video_name}: (background) segmentation={t_seg:.2f}s "
+                    f"csv={t_csv:.2f}s export={t_export:.2f}s clip={t_clip:.2f}s")
+
+    def _segment_and_write_csv(self):
+        """SAM for each significant track, then the per-video CSV (which carries the
+        SAM lengths). Runs here, off the inference thread, so the next video's
+        inference starts at once; the GPU is shared through utility.GPU_LOCK.
+
+        It sets each track's length on the track dicts the UI also holds. The UI
+        reads them only after the post-process pool is idle (_advance_after_video),
+        so there is no concurrent access. A SAM failure on one track keeps that
+        track's bbox length and is logged; the CSV is still written."""
+        ctx = self.seg_ctx
+        tracker, tracks = ctx['tracker'], ctx['tracks']
+        best_frames = ctx.pop('best_frames', {})
+        t0 = time.perf_counter()
+        saved = 0
+        for track_id, track in tracks.items():
+            frame = best_frames.pop(track_id, None)
+            try:
+                if tracker.segment_track(track_id, track, self.output_dir, ctx['video_path'],
+                                         best_frame=frame):
+                    saved += 1
+            except Exception as e:
+                logger.error(f"[segmentation] track {track_id} failed, keeping bbox length: {e}")
+            frame = None  # free the full-res frame before the next track
+        t_seg = time.perf_counter() - t0
+        logger.info(f"[segmentation] saved {saved} track image(s)")
+        t0 = time.perf_counter()
+        try:
+            write_detections_csv(tracks, os.path.join(self.output_dir, 'detection_results'),
+                                 tracker, **ctx['csv'])
+        except Exception as e:
+            logger.error(f"Writing detection CSV failed: {e}")
+        return t_seg, time.perf_counter() - t0
 
 
 def _strip_status_emoji(text):
@@ -1985,7 +2084,8 @@ class VideoProcessingWorker(QObject):
     processing_cancelled = pyqtSignal(str)
     frame_processed = pyqtSignal(QImage)  # owned image — do not queue raw ndarray across threads
     progress_status_changed = pyqtSignal(str)  # current process summary for MainWindow.progress_status
-    postproc_ready = pyqtSignal(dict, str, str)  # (payload, output_dir, video_name) for async export + clip encoding
+    # (payload, output_dir, video_name, seg_ctx): async SAM + CSV + export + clip encoding
+    postproc_ready = pyqtSignal(dict, str, str, object)
     video_timing_ready = pyqtSignal(dict)  # per-video phase timing for the batch summary
 
     def __init__(self, video_path, model, output_dir, drone_type, altitude, flight_location):
@@ -2144,7 +2244,8 @@ class VideoProcessingWorker(QObject):
                     break
 
                 _t_model = time.perf_counter()
-                results = self.model(frame, classes=[0], verbose=False)
+                with GPU_LOCK:  # SAM for the previous video may be on the GPU
+                    results = self.model(frame, classes=[0], verbose=False)
                 _mt = time.perf_counter() - _t_model
                 model_time += _mt
                 yolo_ms.append(_mt * 1000)
@@ -2191,37 +2292,27 @@ class VideoProcessingWorker(QObject):
             if filtered_count:
                 logger.info(f"Filtered out {filtered_count} track(s) below confidence/minimum-frame thresholds")
 
-            # Only save results if not interrupted
-            self.progress_status_changed.emit("Running Segmentation")
-            seg_start = time.perf_counter()
-            # Cooperative stop: a cancel during SAM stops between tracks instead of
-            # the GUI having to terminate() the thread mid-torch call.
-            finished_seg = custom_tracker.save_best_frames(
-                self.output_dir, self.video_path,
-                should_stop=QThread.currentThread().isInterruptionRequested)
-            seg_time = time.perf_counter() - seg_start
-            if finished_seg is False or QThread.currentThread().isInterruptionRequested():
-                _log("interrupted during segmentation")
-                self.progress_status_changed.emit("")
-                self.processing_cancelled.emit(os.path.basename(self.video_path))
-                return
-
-            self.progress_status_changed.emit("Saving detection results")
-            csv_start = time.perf_counter()
-            self.save_detections_csv(
-                significant_tracks,
-                os.path.join(self.output_dir, 'detection_results'),
-                custom_tracker,
-            )
-            csv_time = time.perf_counter() - csv_start
-
-            # Defer the CPU/IO post-processing (training-frame export + GIF encoding) to
-            # a background pool so the next video's inference can start immediately. Move
-            # the frame buffers out of the tracks first so the UI's copy and the
-            # background job never share mutable state.
+            # SAM, the CSV, the training export and the clip encoding all run on the
+            # post-process pool, so the next video's inference starts now. Only the
+            # significant tracks' highest-confidence frames go along at full
+            # resolution; sub-threshold tracks are dropped from the tracker here.
             self.progress_status_changed.emit("Finalizing")
+            seg_time = csv_time = 0.0
+            tracks_created = len(custom_tracker.tracks)
+            custom_tracker.drop_insignificant_frames()
+            custom_tracker.tracks = dict(significant_tracks)
+            best_frames = {tid: tr.pop('best_frame') for tid, tr in significant_tracks.items()
+                           if tr.get('best_frame') is not None}
             payload = self._extract_postproc_payload(significant_tracks)
-            self.postproc_ready.emit(payload, self.output_dir, Path(self.video_path).name)
+            seg_ctx = {
+                'tracker': custom_tracker,
+                'tracks': significant_tracks,
+                'best_frames': best_frames,
+                'video_path': self.video_path,
+                'csv': self._csv_context(),
+            }
+            best_frames = None
+            self.postproc_ready.emit(payload, self.output_dir, Path(self.video_path).name, seg_ctx)
 
             # Per-phase timing breakdown (export + clip are timed in the background job).
             # `infer_time` is the whole sampling-loop wall; break it into decode vs. YOLO
@@ -2239,8 +2330,7 @@ class VideoProcessingWorker(QObject):
                   f"dense={decode_dense_time:.1f}s ({dense_frames}f {dense_ms:.0f}ms/f) | "
                   f"yolo={model_time:.1f}s ({frames_sampled} frames, {ms_per_infer:.0f}ms/f), "
                   f"other={other_time:.1f}s] {total_detections} dets | "
-                  f"segmentation={seg_time:.1f}s csv={csv_time:.2f}s "
-                  f"tracks={track_count} (export+clip deferred to background)")
+                  f"tracks={track_count} (segmentation+csv+export+clip deferred to background)")
 
             # Per-frame timing distribution. The [timing] line reports means; a p95 >> p50
             # exposes tail stalls a mean hides — most usefully the decoder flush after each
@@ -2269,7 +2359,7 @@ class VideoProcessingWorker(QObject):
                   f"frames_with_dets={a['frames_with_dets']} detections={a['detections']} "
                   f"matched={a['matched']} | new_ids: first_frame={a['new_first_frame']} "
                   f"unassigned={a['new_unassigned']} gate_rejected={a['new_from_gate']} | "
-                  f"tracks_created={len(custom_tracker.tracks)} significant={track_count} "
+                  f"tracks_created={tracks_created} significant={track_count} "
                   f"filtered={filtered_count}")
 
             # Per-track discovery line: one row per significant track so a run's actual
@@ -2348,6 +2438,7 @@ class VideoProcessingWorker(QObject):
                 'confidences': list(track.get('confidences', [])),
                 'timestamps': list(track.get('timestamps', [])),
                 'longest_timestamp': track.get('longest_timestamp'),
+                'source_size': track.get('source_size'),
             }
         return payload
 
@@ -2369,54 +2460,14 @@ class VideoProcessingWorker(QObject):
         self.progress_update.emit(100)
         self.processing_complete.emit(tracks, os.path.basename(self.video_path))
 
-    def save_detections_csv(self, tracks, output_dir, tracker=None):
-        csv_path = os.path.join(output_dir, f'{Path(self.video_path).name}.csv')
-        with open(csv_path, 'w', newline='') as csvfile:
-            # 'Length (ft)' is the canonical length every downstream consumer should read:
-            # it resolves the precedence manual > SAM at write time (SAM here; the review
-            # editor overwrites it with the manual value when a human draws a line). The other
-            # length columns are provenance/diagnostics: 'Highest Confidence Length' is the SAM
-            # mask measurement; 'Longest Length' is now the bbox estimate at the best-confidence
-            # frame (a coarse cross-check), not the old outlier-prone max over every frame.
-            fieldnames = ['video_name', 'Flight Location', 'Drone', 'Altitude', 'Track Id', 'Length (ft)',
-                        'Highest Conf Timestamp',
-                        'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
-                        'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
-                        'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length', 'Label',
-                        'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
-            csv_writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-            # Provenance: which detector weights and which app build produced these rows.
-            model_version = rs.model_version_string(MODEL_PATH)
-            app_version = rs.app_version_string(get_build_info())
-            csv_writer.writeheader()
+    def _csv_context(self):
+        """The per-video values write_detections_csv needs, as plain data, so the CSV
+        can be written on the post-process pool after this worker is gone."""
+        return {'video_path': self.video_path, 'flight_location': self.flight_location,
+                'drone_type': self.drone_type, 'altitude': self.altitude}
 
-            for track_id, track in tracks.items():
-                meets_thresholds = tracker.is_significant_track(track) if tracker else True
-                
-                csv_writer.writerow({
-                    'video_name': self.video_path,
-                    'Flight Location': self.flight_location,
-                    'Drone': self.drone_type,        # persisted so the review editor auto-resolves FOV
-                    'Altitude': self.altitude,
-                    'Track Id': track_id,
-                    'Length (ft)': track['longest_length'],   # canonical: SAM now, manual overrides in review
-                    'Highest Conf Timestamp': CustomTracker._format_timestamp(track['best_timestamp']),
-                    'Longest Length Timestamp': CustomTracker._format_timestamp(track['longest_timestamp']),
-                    'Highest Confidence': max(track['confidences']),
-                    'Average Confidence': np.mean(track['confidences']),
-                    'Lowest Confidence': min(track['confidences']),
-                    'Longest Length': track['best_length'],   # bbox at best-conf frame (diagnostic, not max)
-                    'Highest Confidence Length': track['longest_length'], # SAM mask measurement
-                    'Number of Detections': len(track['confidences']),
-                    'Meets Thresholds': meets_thresholds,
-                    'Confidence of Longest Length': track['longest_conf'],
-                    'manual_length_px': '',
-                    'manual_length_ft': '',
-                    # 'Label' + review columns: sub-threshold tracks are kept but labelled
-                    # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
-                    **rs.new_track_fields(meets_thresholds, model_version, app_version),
-                })
-            logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
+    def save_detections_csv(self, tracks, output_dir, tracker=None):
+        write_detections_csv(tracks, output_dir, tracker, **self._csv_context())
 
 
 class DraggableListWidget(QListWidget):
@@ -3339,6 +3390,8 @@ class MainWindow(QMainWindow):
 
     def start_processing(self):
         self.is_processing = True
+        # Invalidate any review wait left over from a cancelled run.
+        self._review_wait_seq = getattr(self, "_review_wait_seq", 0) + 1
         self.batch_timings = []
         self.failed_videos = []
         self._cancel_requested = False
@@ -3497,13 +3550,14 @@ class MainWindow(QMainWindow):
         """Accumulate per-video phase timings for the end-of-batch summary."""
         self.batch_timings.append(timing)
 
-    def dispatch_postproc_job(self, payload, output_dir, video_name):
-        """Queue per-video post-processing (export + GIF) on the background pool so the next video can start inference."""
-        if not payload:
+    def dispatch_postproc_job(self, payload, output_dir, video_name, seg_ctx=None):
+        """Queue per-video post-processing (SAM + CSV + export + clips) on the background
+        pool so the next video can start inference."""
+        if not payload and seg_ctx is None:
             return
         annotation_color, box_thickness, text_thickness, text_scale = get_annotation_settings(self.settings_obj)
         job = PostProcessJob(payload, output_dir, video_name, annotation_color,
-                             box_thickness, text_thickness, text_scale)
+                             box_thickness, text_thickness, text_scale, seg_ctx=seg_ctx)
         self.postproc_pool.start(job)
 
     def update_video_list_emoji(self):
@@ -3798,10 +3852,22 @@ class MainWindow(QMainWindow):
         if self.current_video_index < len(self.video_queue):
             self.process_video(self.video_queue[self.current_video_index])
         else:
-            # Let the last video's background post-processing (export + GIF) finish
-            # writing to disk before building the review page (which loads the GIFs).
+            # Let the last video's background post-processing (SAM, CSV, clips) finish
+            # writing to disk before building the review page (which loads them).
+            # Polled, not waitForDone(): blocking here froze the GUI for the whole of
+            # the last video's segmentation and export.
             self.set_progress_status("Finalizing")
-            self.postproc_pool.waitForDone()
+            self._review_wait_seq = getattr(self, "_review_wait_seq", 0) + 1
+            self._show_review_when_postproc_idle(self._review_wait_seq)
+
+    def _show_review_when_postproc_idle(self, seq):
+        # A cancel (or a new run) since this wait began supersedes it.
+        if seq != getattr(self, "_review_wait_seq", 0) or not self.is_processing:
+            return
+        if not self.postproc_pool.waitForDone(0):
+            QTimer.singleShot(100, lambda: self._show_review_when_postproc_idle(seq))
+            return
+        if True:  # (kept indented as the old else-branch body)
             # Tutorial with no detections: install bundled sample_results so the
             # walkthrough still has a reviewable track (and the complete popup
             # reports that count).

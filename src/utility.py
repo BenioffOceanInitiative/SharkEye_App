@@ -1,6 +1,13 @@
 import os
 import sys
 import json
+import threading
+
+# One GPU, two users: YOLO on the inference thread and SAM on the post-processing
+# pool (SAM runs there so the next video's inference can start at once). Torch's
+# MPS backend is not safe to drive from two threads at the same time, so every
+# model call holds this lock. Uncontended it costs microseconds.
+GPU_LOCK = threading.Lock()
 
 
 def select_torch_device():

@@ -26,10 +26,29 @@ from scipy.optimize import linear_sum_assignment
 
 from log_config import get_logger
 from segmentation.segmentation_model import (
-    run_prediction, find_pixel_length, calculate_shark_length_from_pixel, draw_mask,
+    segment_box, find_pixel_length, calculate_shark_length_from_pixel, draw_mask,
 )
 
 logger = get_logger("sharkeye.tracking")
+
+# Track frame buffers are stored at most this size. Their only consumers (the
+# per-track clip, the shark_frames/ JPGs and the training export) write <=1080p
+# anyway, and one 5.3K BGR frame is ~50 MB against ~6 MB at 1080p, so keeping full
+# resolution here cost GBs per dense clip. Only best_frame (what SAM segments and
+# frames/masks are written from) stays full resolution.
+TRACK_BUFFER_MAX_W, TRACK_BUFFER_MAX_H = 1920, 1080
+
+
+def downscale_to_fit(frame, max_w, max_h):
+    """Resize ``frame`` down to fit within ``(max_w, max_h)`` keeping aspect; return it
+    unchanged if already within bounds. INTER_LINEAR, and the same size rounding as the
+    export path, so a frame downscaled here is not resized again there."""
+    h, w = frame.shape[:2]
+    if w <= max_w and h <= max_h:
+        return frame
+    scale = min(max_w / w, max_h / h)
+    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))),
+                      interpolation=cv2.INTER_LINEAR)
 
 # Default drone field of view (radians); used only when a drone/resolution can't be
 # resolved. ~73 degrees; matches segmentation's FOV_RADIANS.
@@ -313,10 +332,10 @@ class CustomTracker:
             'unique_id': self.next_id,
             'positions': deque([(x, y, w, h)], maxlen=100),
             'confidences': deque([confidence], maxlen=100),
-            # Each cap.retrieve() returns a fresh buffer that is never mutated in place
-            # (all consumers copy before drawing), so store references rather than paying
-            # for a full-frame copy per detection.
-            'frames': deque([frame], maxlen=100),
+            # <=1080p copies (see TRACK_BUFFER_MAX_W); positions stay in source pixels,
+            # so 'source_size' records what they are relative to.
+            'frames': deque([downscale_to_fit(frame, TRACK_BUFFER_MAX_W, TRACK_BUFFER_MAX_H)], maxlen=100),
+            'source_size': (frame.shape[1], frame.shape[0]),
             'timestamps': deque([timestamp], maxlen=100),
             'lengths': deque([length], maxlen=100),
             'best_frame': frame,
@@ -325,7 +344,8 @@ class CustomTracker:
             'best_length': length,
             'best_pos': (x, y, w, h),   # box at the highest-confidence frame; what SAM segments
             'segmentation_duration': 0.0,  # set when SAM runs in save_best_frames (mass_prediction CSV reads it)
-            'longest_frame': frame,
+            # No longest_frame: nothing reads it since SAM moved to best_frame, and it
+            # pinned a second full-res frame per track for the whole session.
             'longest_conf': confidence, 
             'longest_timestamp': timestamp,
             'longest_length': length,            
@@ -351,7 +371,7 @@ class CustomTracker:
         
         track['positions'].append((x, y, w, h))
         track['confidences'].append(confidence)
-        track['frames'].append(frame)
+        track['frames'].append(downscale_to_fit(frame, TRACK_BUFFER_MAX_W, TRACK_BUFFER_MAX_H))
         track['timestamps'].append(timestamp)
         track['lengths'].append(length)
 
@@ -364,7 +384,6 @@ class CustomTracker:
 
         if confidence > .8 and length > track['longest_length']:
             track['longest_conf'] = confidence
-            track['longest_frame'] = frame  # fresh un-mutated buffer; no copy needed
             track['longest_timestamp'] = timestamp
             track['longest_length'] = length
 
@@ -402,117 +421,110 @@ class CustomTracker:
         return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).strftime("%M%S")
 
     def save_best_frames(self, output_dir, video_path, should_stop=None):
-        """Save best frames for each significant track.
+        """Segment and save the best frame of each significant track (synchronous; the
+        CLI paths use this, the GUI calls segment_track from its post-process job).
 
         ``should_stop`` is an optional no-arg callable checked before each track, so
         a GUI cancel can stop between SAM segmentations instead of killing the thread.
         Returns False if it stopped early, True otherwise.
         """
-        video_name = os.path.splitext(os.path.basename(video_path))[0]
-        
         images_saved = 0
-        
         for track_id, track in self.tracks.items():
             if should_stop is not None and should_stop():
                 logger.info("save_best_frames: stop requested, skipping remaining tracks")
                 return False
             if not self.is_significant_track(track):
+                track.pop('best_frame', None)
                 continue
-
-            num_frames = len(track['positions'])
-            avg_confidence = np.mean(track['confidences'])
-
-            # Priority 2: segment the HIGHEST-CONFIDENCE frame, not longest_frame.
-            # longest_frame is chosen by max bbox length gated at conf>0.8, which defaults
-            # to the ENTRY frame when a track never crosses 0.8 (e.g. a faint shark that
-            # peaks at 0.79) and otherwise picks the frame with the largest/noisiest box.
-            # best_* is the clearest view of the animal -> best mask + most reliable length.
-            seg_frame = track.get('best_frame')
-            seg_conf = track.get('best_conf', 0.0)
-            seg_ts = track.get('best_timestamp', 0)
-            seg_bbox = track.get('best_pos') or track['positions'][0]
-
-            if seg_frame is None:
-                continue
-
-            x, y, w, h = seg_bbox
-
-            # SAM is the expensive post-processing step and it runs once per track. Only
-            # run it on significant tracks (same criteria as _count_significant_tracks);
-            # sub-threshold tracks are almost always false positives, keep their
-            # bbox-estimated length, and get no mask.
-            is_significant = (num_frames >= self.min_frames
-                              and avg_confidence > self.confidence_threshold)
-            if is_significant:
-                # SAM (and draw_mask) expect RGB; seg_frame is BGR from the decoder.
-                # Feeding BGR gave the model channel-swapped pixels and measurably worse
-                # masks (it under-captured the shark's extent — up to ~18% shorter length),
-                # so convert once and use RGB for both segmentation and the overlay.
-                rgb_frame = cv2.cvtColor(seg_frame, cv2.COLOR_BGR2RGB)
-                box = (int(x - w/2), int(y - h/2), int(x + w/2), int(y + h/2))
-                _seg_t0 = time.perf_counter()
-                # sam_model_path None -> run_prediction uses its default cached predictor
-                # (GUI); the CLI passes an explicit checkpoint.
-                if self.sam_model_path:
-                    mask = run_prediction(rgb_frame, box, checkpoint_path=self.sam_model_path)
-                else:
-                    mask = run_prediction(rgb_frame, box)
-                track['segmentation_duration'] = time.perf_counter() - _seg_t0
-                pixel_length = find_pixel_length(mask, draw_line=False, viz_name = f'{video_name}-viz')
-                segmentation_length = calculate_shark_length_from_pixel(pixel_length,
-                                                                         original_width=seg_frame.shape[1], original_height=seg_frame.shape[0],
-                                                                         drone_altitude=self.drone_altitude,
-                                                                         fov_radians=self.fov_radians)
-                track['longest_length'] = segmentation_length
-
-                # Length provenance + sanity. Both estimators now share the per-video
-                # calibration (_bbox_length_ft uses the same ground pixel-size as SAM), so a
-                # surviving bbox/SAM divergence means a genuinely loose/tight box, not the old
-                # ~3x calibration gap. Log both, the pixel/mask evidence, and WHICH frame SAM
-                # measured (now the highest-confidence frame, per Priority 2). WARN on a
-                # degenerate mask (near-empty -> unreliable length) or a >=2x divergence.
-                try:
-                    bbox_length = self._bbox_length_ft((x, y, w, h), seg_frame.shape[1], seg_frame.shape[0])
-                    mask_area = int(np.count_nonzero(mask))
-                    try:
-                        frame_idx = track['confidences'].index(seg_conf)
-                    except ValueError:
-                        frame_idx = -1
-                    ratio = (bbox_length / segmentation_length) if segmentation_length > 0 else float('inf')
-                    logger.info(
-                        f"[length] {Path(video_path).name}_{track_id}: sam={segmentation_length:.1f}ft "
-                        f"bbox={bbox_length:.1f}ft (bbox/sam={ratio:.1f}x) | pixel_len={pixel_length:.0f}px "
-                        f"mask_area={mask_area}px | seg_frame idx={frame_idx} conf={seg_conf:.2f} "
-                        f"t={CustomTracker._format_timestamp(seg_ts)}")
-                    if segmentation_length <= 0 or mask_area < 50:
-                        logger.warning(f"[length] {Path(video_path).name}_{track_id}: degenerate SAM mask "
-                                       f"(area={mask_area}px, len={segmentation_length:.1f}ft); length unreliable")
-                    elif ratio >= 2.0 or ratio <= 0.5:
-                        logger.warning(f"[length] {Path(video_path).name}_{track_id}: bbox {bbox_length:.1f}ft vs "
-                                       f"SAM {segmentation_length:.1f}ft diverge {ratio:.1f}x — check box tightness / GSD")
-                except Exception as e:  # logging must never break the pipeline
-                    logger.warning(f"[length] provenance log failed for track {track_id}: {e}")
-
-                mask_overlay = draw_mask(mask, rgb_frame)
-                track['mask_overlay'] = mask_overlay
-
-            filename = f"{Path(video_path).name}_{track_id}.jpg"
-
-            # Save the segmented (highest-confidence) frame — the same one SAM measured —
-            # so the Review frame view, the mask overlay, and the reported length all agree.
-            # The annotated "bounding_boxes/" copy is no longer written: it duplicated this
-            # frame with a box reconstructable from the YOLO label + CSV, was never read back
-            # by the app, and was dropped from upload.
-            cv2.imwrite(os.path.join(output_dir, 'frames', filename), seg_frame)
-
-            # Mask image only exists for segmented (significant) tracks.
-            if is_significant:
-                mask_path = os.path.join(output_dir, 'masks', filename)
-                cv2.imwrite(mask_path, mask_overlay)
-
-            images_saved += 1
-
+            if self.segment_track(track_id, track, output_dir, video_path):
+                images_saved += 1
         logger.info(f"[segmentation] saved {images_saved} track image(s)")
+        return True
+
+    def drop_insignificant_frames(self):
+        """Free the full-res best_frame of every sub-threshold track (they get no
+        mask and no frames/ image), so only significant tracks keep one."""
+        for track in self.tracks.values():
+            if not self.is_significant_track(track):
+                track.pop('best_frame', None)
+
+    def segment_track(self, track_id, track, output_dir, video_path, best_frame=None):
+        """Run SAM on one significant track's highest-confidence frame, set its length,
+        write frames/<video>_<id>.jpg and masks/<video>_<id>.jpg, then free the frame.
+
+        ``best_frame`` overrides ``track['best_frame']`` (the GUI moves the frame into
+        its post-process payload). Returns True if an image was written.
+        """
+        video_name = os.path.splitext(os.path.basename(video_path))[0]
+        # Priority 2: segment the HIGHEST-CONFIDENCE frame, not the longest one.
+        # The longest frame was chosen by max bbox length gated at conf>0.8, which defaults
+        # to the ENTRY frame when a track never crosses 0.8 (e.g. a faint shark that
+        # peaks at 0.79) and otherwise picks the frame with the largest/noisiest box.
+        # best_* is the clearest view of the animal -> best mask + most reliable length.
+        seg_frame = best_frame if best_frame is not None else track.pop('best_frame', None)
+        track.pop('best_frame', None)  # never keep the full-res frame past this call
+        seg_conf = track.get('best_conf', 0.0)
+        seg_ts = track.get('best_timestamp', 0)
+        seg_bbox = track.get('best_pos') or track['positions'][0]
+        if seg_frame is None:
+            return False
+
+        x, y, w, h = seg_bbox
+        # SAM (and draw_mask) expect RGB; seg_frame is BGR from the decoder.
+        # Feeding BGR gave the model channel-swapped pixels and measurably worse
+        # masks (it under-captured the shark's extent — up to ~18% shorter length),
+        # so convert once and use RGB for both segmentation and the overlay.
+        rgb_frame = cv2.cvtColor(seg_frame, cv2.COLOR_BGR2RGB)
+        box = (int(x - w/2), int(y - h/2), int(x + w/2), int(y + h/2))
+        _seg_t0 = time.perf_counter()
+        # sam_model_path None -> the default cached predictor (GUI); the CLI passes
+        # an explicit checkpoint.
+        mask = segment_box(rgb_frame, box, checkpoint_path=self.sam_model_path)
+        track['segmentation_duration'] = time.perf_counter() - _seg_t0
+        pixel_length = find_pixel_length(mask, draw_line=False, viz_name=f'{video_name}-viz')
+        segmentation_length = calculate_shark_length_from_pixel(pixel_length,
+                                                                 original_width=seg_frame.shape[1], original_height=seg_frame.shape[0],
+                                                                 drone_altitude=self.drone_altitude,
+                                                                 fov_radians=self.fov_radians)
+        track['longest_length'] = segmentation_length
+
+        # Length provenance + sanity. Both estimators now share the per-video
+        # calibration (_bbox_length_ft uses the same ground pixel-size as SAM), so a
+        # surviving bbox/SAM divergence means a genuinely loose/tight box, not the old
+        # ~3x calibration gap. Log both, the pixel/mask evidence, and WHICH frame SAM
+        # measured (now the highest-confidence frame, per Priority 2). WARN on a
+        # degenerate mask (near-empty -> unreliable length) or a >=2x divergence.
+        try:
+            bbox_length = self._bbox_length_ft((x, y, w, h), seg_frame.shape[1], seg_frame.shape[0])
+            mask_area = int(np.count_nonzero(mask))
+            try:
+                frame_idx = list(track['confidences']).index(seg_conf)
+            except ValueError:
+                frame_idx = -1
+            ratio = (bbox_length / segmentation_length) if segmentation_length > 0 else float('inf')
+            logger.info(
+                f"[length] {Path(video_path).name}_{track_id}: sam={segmentation_length:.1f}ft "
+                f"bbox={bbox_length:.1f}ft (bbox/sam={ratio:.1f}x) | pixel_len={pixel_length:.0f}px "
+                f"mask_area={mask_area}px | seg_frame idx={frame_idx} conf={seg_conf:.2f} "
+                f"t={CustomTracker._format_timestamp(seg_ts)} sam={track['segmentation_duration']:.2f}s")
+            if segmentation_length <= 0 or mask_area < 50:
+                logger.warning(f"[length] {Path(video_path).name}_{track_id}: degenerate SAM mask "
+                               f"(area={mask_area}px, len={segmentation_length:.1f}ft); length unreliable")
+            elif ratio >= 2.0 or ratio <= 0.5:
+                logger.warning(f"[length] {Path(video_path).name}_{track_id}: bbox {bbox_length:.1f}ft vs "
+                               f"SAM {segmentation_length:.1f}ft diverge {ratio:.1f}x — check box tightness / GSD")
+        except Exception as e:  # logging must never break the pipeline
+            logger.warning(f"[length] provenance log failed for track {track_id}: {e}")
+
+        filename = f"{Path(video_path).name}_{track_id}.jpg"
+        # Save the segmented (highest-confidence) frame — the same one SAM measured —
+        # so the Review frame view, the mask overlay, and the reported length all agree.
+        # The annotated "bounding_boxes/" copy is no longer written: it duplicated this
+        # frame with a box reconstructable from the YOLO label + CSV, was never read back
+        # by the app, and was dropped from upload.
+        cv2.imwrite(os.path.join(output_dir, 'frames', filename), seg_frame)
+        # The overlay is written, not kept on the track (it is a second full-res image).
+        cv2.imwrite(os.path.join(output_dir, 'masks', filename), draw_mask(mask, rgb_frame))
         return True
 
     def reset(self):
