@@ -88,7 +88,8 @@ datas += [
     (str(HERE / "assets" / "images"),       "assets/images"),
     (str(HERE / "assets" / "logo"),         "assets/logo"),
     (str(HERE / "model_weights" / "runs-detect-train-weights-best.pt"), "model_weights"),
-    (str(HERE / "model_weights" / "sam_vit_b_01ec64.pth"),              "model_weights"),
+    # fp16 copy of SAM (188 MB, not 375 MB); made by download_models_from_gcs.py.
+    (str(HERE / "model_weights" / "sam_vit_b_01ec64_fp16.pth"),         "model_weights"),
     (str(HERE / "docs"), "docs"),
     (str(_version_path), "."),                        # build identifier: os/commit/committed_at
 ]

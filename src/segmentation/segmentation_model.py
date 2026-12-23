@@ -25,12 +25,19 @@ ASPECT_RATIO = ORIGINAL_WIDTH / ORIGINAL_HEIGHT
 DRONE_ALTITUDE_M = 40
 FOV_RADIANS = 1.274090354  # From estimate of 73 degrees
 
-DEFAULT_SAM_CHECKPOINT = Path("model_weights/sam_vit_b_01ec64.pth")
+# The app ships an fp16 copy of the SAM weights (half the size; see
+# model_weights/make_fp16_sam.py). load_state_dict casts them back into the fp32
+# model, so inference is unchanged. Fall back to the fp32 file where only that one
+# exists (a dev checkout that has not re-run the download script).
+_SAM_FP16 = Path("model_weights/sam_vit_b_01ec64_fp16.pth")
+_SAM_FP32 = Path("model_weights/sam_vit_b_01ec64.pth")
+DEFAULT_SAM_CHECKPOINT = _SAM_FP16 if os.path.exists(resource_path(_SAM_FP16)) else _SAM_FP32
 
 _MODEL_TYPES = {
     "sam_vit_h_4b8939.pth": "vit_h",
     "sam_vit_l_0b3195.pth": "vit_l",
     "sam_vit_b_01ec64.pth": "vit_b",
+    "sam_vit_b_01ec64_fp16.pth": "vit_b",
 }
 
 

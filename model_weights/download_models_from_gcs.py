@@ -3,6 +3,7 @@ from pathlib import Path
 from tqdm import tqdm
 import requests
 import os
+import sys
 
 def download_models_from_gcs():
     """
@@ -58,5 +59,18 @@ def download_models_from_gcs():
     except Exception as e:
         raise Exception(f"Failed to download models from API: {e}")
 
+def make_fp16_sam():
+    """The app bundles an fp16 copy of SAM (half the size); derive it locally."""
+    try:
+        from make_fp16_sam import make_fp16
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from make_fp16_sam import make_fp16
+    src = os.path.join("model_weights", "sam_vit_b_01ec64.pth")
+    if os.path.exists(src):
+        make_fp16(src, os.path.join("model_weights", "sam_vit_b_01ec64_fp16.pth"))
+
+
 if __name__ == "__main__":
-    download_models_from_gcs() 
+    download_models_from_gcs()
+    make_fp16_sam() 
