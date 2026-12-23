@@ -61,9 +61,11 @@ hidden_imports += collect_submodules("PyQt6.QtCore")
 hidden_imports += collect_submodules("PyQt6.QtGui")
 hidden_imports += collect_submodules("PyQt6.QtWidgets")
 hidden_imports += collect_submodules("PyQt6.QtSvgWidgets")
-hidden_imports += collect_submodules("ultralytics")
+# ultralytics submodules + data files: see hook-ultralytics.py
 hidden_imports += collect_submodules("segment_anything")
-hidden_imports += collect_submodules("scipy")
+# scipy: PyInstaller's own hooks follow the real imports (linear_sum_assignment,
+# spatial.distance, ConvexHull, plus what ultralytics needs). Forcing every submodule
+# and every scipy native lib in added tens of MB.
 hidden_imports += collect_submodules("av")           # PyAV: keyframe-scan decode path
 # If you truly use these, uncomment; otherwise leave out to avoid build errors
 # hidden_imports += ["lapx", "dask"]
@@ -74,7 +76,6 @@ datas += collect_data_files("PyQt6.QtCore")
 datas += collect_data_files("PyQt6.QtGui")
 datas += collect_data_files("PyQt6.QtWidgets") 
 datas += collect_data_files("PyQt6.QtSvgWidgets")                # Qt plugins/resources
-datas += collect_data_files("ultralytics")
 # torch ships C++ headers (include/) and a test suite that are useless at runtime;
 # keep only the real runtime data files to trim ~tens of MB.
 datas += [t for t in collect_data_files("torch")
@@ -92,6 +93,11 @@ datas += [
     (str(HERE / "docs"), "docs"),
     (str(_version_path), "."),                        # build identifier: os/commit/committed_at
 ]
+# The tutorial clip is ~63 MB. Not re-encoded yet (a human should pick the segment and
+# check the tour still finds a shark). Suggested, keeping the source resolution because
+# the length maths assumes it (CLAUDE.md):
+#   ffmpeg -ss <start> -i sample_data/example_footage.mp4 -t 15 -an -c:v libx264 \
+#     -preset slow -crf 26 -pix_fmt yuv420p -movflags +faststart sample_data/example_footage_short.mp4
 _example_footage = HERE / "sample_data" / "example_footage.mp4"
 if _example_footage.is_file():
     datas += [(str(_example_footage), "sample_data")]
@@ -107,7 +113,6 @@ if _example_footage_data.is_file():
 binaries  = []
 binaries += collect_dynamic_libs("cv2")              # includes ffmpeg dlls
 binaries += collect_dynamic_libs("numpy")
-binaries += collect_dynamic_libs("scipy")
 binaries += collect_dynamic_libs("torch")
 # PyAV ships its own libav (libavcodec/format/util/...) dylibs. cv2 also bundles a
 # libav build, so BOTH end up in the app — this is the dual-libav coexistence that
@@ -166,6 +171,11 @@ a = Analysis(
         # NOTE: torchvision is NOT excluded — ultralytics imports it at inference time
         # (autobackend.warmup + torchvision NMS in nms.py), so it must stay bundled.
         'dask',
+        # Not used at runtime. google.cloud is only imported inside utility.post_help_docs(),
+        # which CI calls from source; the app uploads via requests to a Cloud Function.
+        # matplotlib is only imported for debug plots (draw_mask/draw_line, never enabled
+        # in the app); ultralytics 8.4 no longer imports it.
+        'google.cloud', 'matplotlib',
         # Qt modules the app never touches (it only uses QtCore/QtGui/QtWidgets/QtSvg/QtSvgWidgets)
         'PyQt6.QtBluetooth', 'PyQt6.QtNfc',
         'PyQt6.QtQml', 'PyQt6.QtQuick', 'PyQt6.QtQuick3D',
