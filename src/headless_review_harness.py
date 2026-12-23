@@ -98,13 +98,13 @@ def main():
     # app reads. Useful for exercising the review flow on footage where the shark is
     # faint / briefly visible without permanently changing the user's settings.
     if args.confidence is not None or args.min_frames is not None:
-        from PyQt6.QtCore import QSettings
-        s = QSettings("BOSL", "SharkEye_App")
+        from sharkeye.settings import AppSettings, Key
+        s = AppSettings()
         if args.confidence is not None:
-            s.setValue("confidence_threshold", str(args.confidence))
+            s.set(Key.CONFIDENCE_THRESHOLD, str(args.confidence))
             log(f"[cfg] confidence_threshold -> {args.confidence}")
         if args.min_frames is not None:
-            s.setValue("min_frames", str(args.min_frames))
+            s.set(Key.MIN_FRAMES, str(args.min_frames))
             log(f"[cfg] min_frames -> {args.min_frames}")
         s.sync()
 

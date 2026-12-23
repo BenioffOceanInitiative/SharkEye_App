@@ -7,8 +7,8 @@ the offscreen harness, the embedded ``mass_prediction`` batch, and the standalon
 ``headless_prediction`` CLI — imports the tracker and length helpers from here so a
 fix lands once instead of in N copies.
 
-This module is intentionally PyQt-free at import time: QSettings is imported lazily
-inside ``CustomTracker.__init__`` only when detection thresholds are not passed in, so
+This module is intentionally PyQt-free at import time: the settings store is opened
+lazily (sharkeye.settings) inside ``CustomTracker.__init__`` only when detection thresholds are not passed in, so
 the headless CLI can use it without a hard Qt dependency.
 """
 
@@ -54,31 +54,18 @@ def downscale_to_fit(frame, max_w, max_h):
 # resolved. ~73 degrees; matches segmentation's FOV_RADIANS.
 DEFAULT_FOV_RADIANS = 1.274090354
 
-# Drone -> resolution -> horizontal FOV (radians). Moved here from sharkeye_app so the GUI,
-# mass_prediction, and the headless CLI resolve the SAME per-video FOV (which the length
-# math depends on) instead of the CLIs silently defaulting. Keep in sync with the GUI's
-# editable drone map (seeded into QSettings); load_drone_settings prefers that map.
-DEFAULT_DRONE_SETTINGS = {
-    "Mavic 2 Pro": {
-        "Resolution": {
-            "(2688, 1512)": math.radians(73)
-        }
-    },
-    "Air 2S": {
-        "Resolution": {
-            "(2688, 1512)": math.radians(63.5),
-            "(5472, 3078)": math.radians(82.9)
-        }
-    }
-}
+# Drone -> resolution -> horizontal FOV (radians), shared by the GUI, mass_prediction and
+# the headless CLI so they resolve the SAME per-video FOV (which the length math depends
+# on). Defined in sharkeye.domain.drones; load_drone_settings prefers the user's map.
+from sharkeye.domain.drones import DEFAULT_DRONE_SETTINGS, resolution_key  # noqa: E402
 
 
 def load_drone_settings():
     """Return the drone->resolution->FOV map: the GUI-seeded QSettings map if present,
     else the built-in defaults. PyQt is imported lazily so the headless CLI needs no Qt."""
     try:
-        from PyQt6.QtCore import QSettings
-        raw = QSettings("BOSL", "SharkEye_App").value("drone_settings")
+        from sharkeye.settings import AppSettings, Key
+        raw = AppSettings().stored(Key.DRONE_SETTINGS)
         if raw:
             return json.loads(raw)
     except Exception:
@@ -94,7 +81,7 @@ def resolve_fov_radians(drone, width, height, drone_settings=None):
     should keep the default FOV (and probably warn)."""
     settings = drone_settings if drone_settings is not None else load_drone_settings()
     try:
-        return float(settings[drone]["Resolution"][f"({width}, {height})"])
+        return float(settings[drone]["Resolution"][resolution_key(width, height)])
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -170,12 +157,12 @@ class CustomTracker:
         # module PyQt-free at import time.
         if min_frames is None or confidence_threshold is None:
             try:
-                from PyQt6.QtCore import QSettings
-                _s = QSettings("BOSL", "SharkEye_App")
+                from sharkeye.settings import AppSettings, Key
+                _s = AppSettings()
                 if min_frames is None:
-                    min_frames = _s.value("min_frames", "5")
+                    min_frames = _s.get(Key.MIN_FRAMES)
                 if confidence_threshold is None:
-                    confidence_threshold = _s.value("confidence_threshold", "0.40")
+                    confidence_threshold = _s.get(Key.CONFIDENCE_THRESHOLD)
             except Exception:
                 pass
 

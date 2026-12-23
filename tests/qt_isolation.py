@@ -5,7 +5,8 @@ Shared by the offscreen boot test and the golden-output pipeline driver. Call
 
 * QSettings("BOSL", "SharkEye_App") is redirected to a throwaway .ini file, so the
   user's real preferences are never read or written and every run starts from the
-  app's defaults.
+  app's defaults. (The app opens its store through ``sharkeye.settings.open_store()``,
+  which looks ``QtCore.QSettings`` up at call time, so the redirect covers it.)
 * ``utility.get_results_dir()`` returns a temp folder, so no experiment lands in
   the repo's ``results/``.
 * Any custom ``QDialog.exec()`` (welcome/tutorial, upload prompts) is rejected at

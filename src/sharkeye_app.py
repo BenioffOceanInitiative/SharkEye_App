@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit, QTreeWidget, 
                              QTreeWidgetItem, QFormLayout, QHeaderView, QCheckBox, QStackedLayout, QColorDialog,
                              QSlider, QMenuBar, QSplitter, QScrollArea)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QByteArray, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSize, QRect, QPoint, QByteArray, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
 from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
 from PyQt6.QtSvg import QSvgRenderer  # TODO: remove — unused (moved to theme.py colored_svg_icon)
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -178,6 +178,16 @@ from sharkeye.services.upload import (
 )
 
 
+# Settings: one key/default table and typed access (refactor step 2). DEFAULT_DRONE_SETTINGS
+# lives in sharkeye.domain.drones (re-exported by `tracking`) so the GUI and the headless
+# CLIs resolve the same per-video FOV.
+from sharkeye.config import (UPDATE_ENDPOINT, PLAYBACK_SPEEDS, DEFAULT_PLAYBACK_SPEED,
+                             DEFAULT_ANNOTATION_COLOR)
+from sharkeye.domain.drones import parse_resolution_key
+from sharkeye.settings import (AppSettings, Key, ensure_app_settings, get_drone_settings_dict,
+                               get_detection_labels, save_detection_labels)
+
+
 def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight_location,
                          drone_type, altitude):
     """The detection CSV writer with this module's current MODEL_PATH and build info."""
@@ -187,64 +197,9 @@ def write_detections_csv(tracks, output_dir, tracker=None, *, video_path, flight
         build_info=get_build_info())
 
 
-# DEFAULT_DRONE_SETTINGS now lives in `tracking` (imported above) so the GUI and the
-# headless CLIs resolve the same per-video FOV.
-
-
-def ensure_app_settings(settings_obj=None):
-    """Seed QSettings defaults when missing (fresh CI runners, first launch, etc.)."""
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
-    if not settings_obj.value("drone_settings"):
-        settings_obj.setValue("drone_settings", json.dumps(DEFAULT_DRONE_SETTINGS))
-    if not settings_obj.value("confidence_threshold"):
-        settings_obj.setValue("confidence_threshold", "0.40")
-    if not settings_obj.value("min_frames"):
-        settings_obj.setValue("min_frames", "5")
-    if not settings_obj.value("playback_min_frames"):
-        settings_obj.setValue("playback_min_frames", "5")
-    if not settings_obj.value("playback_speed"):
-        settings_obj.setValue("playback_speed", str(DEFAULT_PLAYBACK_SPEED))
-    if not settings_obj.value("enable_auto_upload"):
-        settings_obj.setValue("enable_auto_upload", "false")
-    if not settings_obj.value("ignore_update"):
-        settings_obj.setValue("ignore_update", "false")
-    if not settings_obj.value("detection_labels"):
-        save_detection_labels(settings_obj, list(DEFAULT_DETECTION_LABELS))
-    return settings_obj
-
-
-def get_drone_settings_dict(settings_obj=None):
-    """Return the drone settings dict, seeding defaults if needed."""
-    settings_obj = ensure_app_settings(settings_obj)
-    return json.loads(settings_obj.value("drone_settings"))
-
-
-def get_detection_labels(settings_obj):
-    value = settings_obj.value("detection_labels")
-    if not value:
-        return list(DEFAULT_DETECTION_LABELS)
-    try:
-        labels = json.loads(value)
-        if isinstance(labels, list) and labels and all(isinstance(x, str) for x in labels):
-            return labels
-    except (json.JSONDecodeError, TypeError):
-        pass
-    return list(DEFAULT_DETECTION_LABELS)
-
-
-def save_detection_labels(settings_obj, labels):
-    settings_obj.setValue("detection_labels", json.dumps(labels))
-
-
 # Trailing entry in the home screen's drone dropdown that opens the Add New Drone dialog.
 ADD_DRONE_ITEM_TEXT = "➕ Add New Drone…"
 ADD_DRONE_SENTINEL = "__add_drone__"
-
-# Review-clip playback rates, as multiples of the clips' native 10 fps. Detection clips
-# are built from sparsely sampled frames, so even 1x replays far faster than real time;
-# 0.5x is the default because reviewers need time to judge each detection.
-PLAYBACK_SPEEDS = (0.5, 1.0)
-DEFAULT_PLAYBACK_SPEED = 0.5
 
 # Accessibility annotation preview. Drawn at PREVIEW_RENDER_* with the user's literal
 # cv2 parameters (so a thickness of 2 really is 2 px, as on an exported frame), then
@@ -254,11 +209,10 @@ PREVIEW_RENDER_WIDTH, PREVIEW_RENDER_HEIGHT = 640, 360
 PREVIEW_DISPLAY_WIDTH, PREVIEW_DISPLAY_HEIGHT = 360, 203
 
 
-# Cloud Function that serves version checks + build downloads (same endpoint the
-# model download uses). `?request=check_version` compares commits; `?request=check_docs`
-# syncs help docs in-app; the default request (`?user_os=<os>`) redirects to a signed
-# URL for the latest build.
-UPDATE_ENDPOINT = "https://us-central1-sharkeye-329715.cloudfunctions.net/sign-up"
+# UPDATE_ENDPOINT (sharkeye.config) is the Cloud Function that serves version checks +
+# build downloads (same endpoint the model download uses). `?request=check_version`
+# compares commits; `?request=check_docs` syncs help docs in-app; the default request
+# (`?user_os=<os>`) redirects to a signed URL for the latest build.
 
 
 def get_build_info():
@@ -530,25 +484,8 @@ class DroneSettingsPage(QWidget):
         self.tree.itemClicked.connect(self.enable_action_buttons)
 
     def load_settings(self):
-        default_drones = {
-            "Mavic 2 Pro": {
-                "Resolution": {
-                    "(2688, 1512)": math.radians(73)
-                }
-            },
-            "Air 2S": {
-                "Resolution": {
-                    "(2688, 1512)": math.radians(63.5),
-                    "(5472, 3078)": math.radians(82.9)
-                }
-            }
-        }
-
-        value = self.settings_obj.value("drone_settings")
-        if not value:
-            self.settings_obj.setValue("drone_settings", json.dumps(default_drones))
-            value = self.settings_obj.value("drone_settings")
-        self.settings = json.loads(value)
+        # Seeds the default drones first if none are saved.
+        self.settings = self.settings_obj.drone_settings
 
         self.populate_tree()
 
@@ -559,7 +496,7 @@ class DroneSettingsPage(QWidget):
             self.tree.addTopLevelItem(drone_item)
 
             for resolution, fov in drone_settings["Resolution"].items():
-                width, height = eval(resolution)
+                width, height = parse_resolution_key(resolution)
                 resolution_label = f"{width}x{height}"
                 resolution_item = QTreeWidgetItem([resolution_label])
                 drone_item.addChild(resolution_item)
@@ -696,7 +633,7 @@ class DroneSettingsPage(QWidget):
                 self.save_settings()
 
     def save_settings(self):
-        self.settings_obj.setValue("drone_settings", json.dumps(self.settings))
+        self.settings_obj.drone_settings = self.settings
         self.populate_tree()
 
 class EditDroneDialog(QDialog):
@@ -1046,8 +983,8 @@ class ConfidencePage(QWidget):
     def __init__(self, settings_obj, parent=None):
         super().__init__(parent)
         self.settings_obj = settings_obj
-        self.confidence_threshold = self.settings_obj.value("confidence_threshold")
-        self.min_frames = self.settings_obj.value("min_frames")
+        self.confidence_threshold = self.settings_obj.get(Key.CONFIDENCE_THRESHOLD)
+        self.min_frames = self.settings_obj.get(Key.MIN_FRAMES)
 
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(10, 10, 10, 10)
@@ -1104,15 +1041,15 @@ class ConfidencePage(QWidget):
             QMessageBox.warning(self, "Invalid Range", "Minimum frames for a detection must be >= 1.")
             return
 
-        self.settings_obj.setValue("confidence_threshold", f"{conf_val:.2f}")
-        self.settings_obj.setValue("min_frames", str(min_val))
+        self.settings_obj.set(Key.CONFIDENCE_THRESHOLD, f"{conf_val:.2f}")
+        self.settings_obj.set(Key.MIN_FRAMES, str(min_val))
         QMessageBox.information(self, "Saved", f"Settings saved")
 
     def on_reset(self):
-        self.settings_obj.setValue("confidence_threshold", "0.40")
-        self.settings_obj.setValue("min_frames", "5")
-        self.confidence_input.setText(self.settings_obj.value("confidence_threshold"))
-        self.min_frames_input.setText(self.settings_obj.value("min_frames"))
+        for key in (Key.CONFIDENCE_THRESHOLD, Key.MIN_FRAMES):
+            self.settings_obj.reset(key)
+        self.confidence_input.setText(self.settings_obj.get(Key.CONFIDENCE_THRESHOLD))
+        self.min_frames_input.setText(self.settings_obj.get(Key.MIN_FRAMES))
         QMessageBox.information(self, "Reset", "Confidence threshold reset to 0.40 and Minimum frames for a detection reset to 5")
 
 
@@ -1120,7 +1057,7 @@ class PlaybackSettingsPage(QWidget):
     def __init__(self, settings_obj, parent=None):
         super().__init__(parent)
         self.settings_obj = settings_obj
-        self.playback_min_frames = self.settings_obj.value("playback_min_frames", "5")
+        self.playback_min_frames = self.settings_obj.get(Key.PLAYBACK_MIN_FRAMES)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -1145,7 +1082,7 @@ class PlaybackSettingsPage(QWidget):
         self.playback_speed_combo = QComboBox()
         for multiplier in PLAYBACK_SPEEDS:
             self.playback_speed_combo.addItem(f"{multiplier:g}x", multiplier)
-        self._select_speed(self.settings_obj.value("playback_speed", str(DEFAULT_PLAYBACK_SPEED)))
+        self._select_speed(self.settings_obj.get(Key.PLAYBACK_SPEED))
 
         save_btn = QPushButton("Save")
         reset_btn = QPushButton("Reset to Default")
@@ -1180,14 +1117,14 @@ class PlaybackSettingsPage(QWidget):
             QMessageBox.warning(self, "Invalid Range", "Minimum frames to animate must be >= 1.")
             return
 
-        self.settings_obj.setValue("playback_min_frames", str(min_val))
-        self.settings_obj.setValue("playback_speed", str(self.playback_speed_combo.currentData()))
+        self.settings_obj.playback_min_frames = min_val
+        self.settings_obj.playback_speed = self.playback_speed_combo.currentData()
         QMessageBox.information(self, "Saved", "Playback settings saved")
 
     def on_reset(self):
-        self.settings_obj.setValue("playback_min_frames", "5")
-        self.settings_obj.setValue("playback_speed", str(DEFAULT_PLAYBACK_SPEED))
-        self.playback_min_frames_input.setText(self.settings_obj.value("playback_min_frames"))
+        for key in (Key.PLAYBACK_MIN_FRAMES, Key.PLAYBACK_SPEED):
+            self.settings_obj.reset(key)
+        self.playback_min_frames_input.setText(self.settings_obj.get(Key.PLAYBACK_MIN_FRAMES))
         self._select_speed(DEFAULT_PLAYBACK_SPEED)
         QMessageBox.information(
             self, "Reset", f"Playback settings reset (5 frames, {DEFAULT_PLAYBACK_SPEED:g}x)")
@@ -1233,7 +1170,7 @@ class ProcessingDevicePage(QWidget):
             if value == "mps" and sys.platform != "darwin":
                 continue
             self.combo.addItem(text, value)
-        saved = str(self.settings_obj.value("processing_device", "auto") or "auto")
+        saved = self.settings_obj.processing_device
         index = self.combo.findData(saved)
         self.combo.setCurrentIndex(index if index >= 0 else 0)
         row.addWidget(self.combo, 1)
@@ -1255,9 +1192,9 @@ class ProcessingDevicePage(QWidget):
 
     def on_save(self):
         value = self.combo.currentData()
-        self.settings_obj.setValue("processing_device", value)
+        self.settings_obj.processing_device = value
         if value == "auto":
-            self.settings_obj.remove("mps_probe_result")  # check the Apple GPU again
+            self.settings_obj.remove(Key.MPS_PROBE_RESULT)  # check the Apple GPU again
         self.settings_obj.sync()
         QMessageBox.information(self, "Saved",
                                 "Processing device saved. It takes effect the next time "
@@ -1390,22 +1327,10 @@ class AccessibilityPage(QWidget):
         self.settings_obj = settings_obj
         
         # Load current settings or use defaults
-        default_color = (255, 96, 31)  # Neon orange in RGB
-        color_str = str(self.settings_obj.value(
-            "annotation_color",
-            f"{default_color[0]},{default_color[1]},{default_color[2]}",
-        ) or "")
-        color_parts = color_str.split(",")
-        try:
-            self.annotation_color = tuple(int(c.strip()) for c in color_parts)
-            if len(self.annotation_color) != 3:
-                self.annotation_color = default_color
-        except ValueError:
-            self.annotation_color = default_color
-        
-        self.box_thickness = int(self.settings_obj.value("box_thickness", "2"))
-        self.text_thickness = int(self.settings_obj.value("text_thickness", "2"))
-        self.text_scale = float(self.settings_obj.value("text_scale", "2.0"))
+        self.annotation_color = self.settings_obj.annotation_color
+        self.box_thickness = self.settings_obj.box_thickness
+        self.text_thickness = self.settings_obj.text_thickness
+        self.text_scale = self.settings_obj.text_scale
 
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(10, 10, 10, 10)
@@ -1561,11 +1486,11 @@ class AccessibilityPage(QWidget):
 
         # Save settings
         color_str = f"{self.annotation_color[0]},{self.annotation_color[1]},{self.annotation_color[2]}"
-        self.settings_obj.setValue("annotation_color", color_str)
-        self.settings_obj.remove("review_box_color")
-        self.settings_obj.setValue("box_thickness", str(box_thick))
-        self.settings_obj.setValue("text_thickness", str(text_thick))
-        self.settings_obj.setValue("text_scale", str(text_scale_val))
+        self.settings_obj.set(Key.ANNOTATION_COLOR, color_str)
+        self.settings_obj.remove(Key.REVIEW_BOX_COLOR)
+        self.settings_obj.set(Key.BOX_THICKNESS, str(box_thick))
+        self.settings_obj.set(Key.TEXT_THICKNESS, str(text_thick))
+        self.settings_obj.set(Key.TEXT_SCALE, str(text_scale_val))
         
         self.box_thickness = box_thick
         self.text_thickness = text_thick
@@ -1595,7 +1520,7 @@ class CloudUploadPage(HistoricalExperimentsPage):
         super().__init__(parent)
         self.settings_obj = settings_obj
         # Convert setting string to a boolean
-        enable_auto_upload_bool = str(self.settings_obj.value("enable_auto_upload")).lower() == "true"
+        enable_auto_upload_bool = self.settings_obj.enable_auto_upload
 
         # --- Layout setup ---
         layout = QVBoxLayout(self)
@@ -1613,7 +1538,7 @@ class CloudUploadPage(HistoricalExperimentsPage):
 
         # --- Update check checkbox ---
         # Stored as "ignore_update"; the checkbox is the positive phrasing (checked = check).
-        check_updates_bool = str(self.settings_obj.value("ignore_update")).lower() != "true"
+        check_updates_bool = not self.settings_obj.ignore_update
         self.check_updates_checkbox = QCheckBox("Check for app updates on startup")
         self.check_updates_checkbox.setChecked(check_updates_bool)
         self.check_updates_checkbox.clicked.connect(self._on_check_updates_clicked)
@@ -1666,7 +1591,7 @@ class CloudUploadPage(HistoricalExperimentsPage):
     def _on_auto_upload_clicked(self, checked):
         if not checked:
             logger.info("[upload] Auto-upload disabled by user")
-            self.settings_obj.setValue("enable_auto_upload", "false")
+            self.settings_obj.enable_auto_upload = False
             return
         reply = QMessageBox.question(
             self,
@@ -1683,33 +1608,17 @@ class CloudUploadPage(HistoricalExperimentsPage):
             self.auto_upload_checkbox.blockSignals(False)
             return
         logger.info("[upload] Auto-upload enabled by user")
-        self.settings_obj.setValue("enable_auto_upload", "true")
+        self.settings_obj.enable_auto_upload = True
 
     def _on_check_updates_clicked(self, checked):
         # Checkbox is positive ("check on startup"); the stored flag is the inverse.
-        self.settings_obj.setValue("ignore_update", "false" if checked else "true")
+        self.settings_obj.ignore_update = not checked
 
 
 def get_annotation_settings(settings_obj):
     """Get annotation color, thickness, and scale from settings"""
-    default_color = (255, 96, 31)  # Neon orange in RGB
-    color_str = str(settings_obj.value(
-        "annotation_color",
-        f"{default_color[0]},{default_color[1]},{default_color[2]}",
-    ) or "")
-    color_parts = color_str.split(",")
-    try:
-        annotation_color = tuple(int(c.strip()) for c in color_parts)
-        if len(annotation_color) != 3:
-            annotation_color = default_color
-    except ValueError:
-        annotation_color = default_color
-
-    box_thickness = int(settings_obj.value("box_thickness", "2"))
-    text_thickness = int(settings_obj.value("text_thickness", "2"))
-    text_scale = float(settings_obj.value("text_scale", "2.0"))
-
-    return annotation_color, box_thickness, text_thickness, text_scale
+    s = AppSettings.wrap(settings_obj)
+    return s.annotation_color, s.box_thickness, s.text_thickness, s.text_scale
 
 
 def render_annotation_preview(annotation_color, box_thickness, text_thickness, text_scale):
@@ -2251,7 +2160,7 @@ class VideoProcessingWorker(QObject):
         self.drone_type = drone_type
         self.altitude = altitude
         self.flight_location = flight_location
-        self.detection_threshold = float(self.settings_obj.value("confidence_threshold", "0.40"))
+        self.detection_threshold = self.settings_obj.confidence_threshold
         self.drone_settings = get_drone_settings_dict(self.settings_obj)
         
     def run(self):
@@ -2854,7 +2763,7 @@ class MainWindow(QMainWindow):
 
     def check_for_update(self):
         """Kick off a background version check against the Cloud Function on startup."""
-        if str(self.settings_obj.value("ignore_update", "false")).lower() == "true":
+        if self.settings_obj.ignore_update:
             return
 
         build_info = get_build_info()
@@ -2897,7 +2806,7 @@ class MainWindow(QMainWindow):
         box.exec()
 
         if dont_ask_checkbox.isChecked():
-            self.settings_obj.setValue("ignore_update", "true")
+            self.settings_obj.ignore_update = True
 
         if box.clickedButton() is download_btn:
             download_url = f"{UPDATE_ENDPOINT}?user_os={os_key}"
@@ -3296,7 +3205,7 @@ class MainWindow(QMainWindow):
         self.stack_widget.addWidget(self.review_widget)
     
     def update_available_drones(self, select_drone=None):
-        value = self.settings_obj.value("drone_settings")
+        value = self.settings_obj.stored(Key.DRONE_SETTINGS)
         if not value:
             return  # No drones saved yet
 
@@ -3317,7 +3226,7 @@ class MainWindow(QMainWindow):
         )
 
         # Never restore onto the sentinel — findText only matches real drone names.
-        preferred = select_drone or self.settings_obj.value("last_drone_type")
+        preferred = select_drone or self.settings_obj.last_drone_type
         if preferred:
             idx = self.drone_select.findText(str(preferred))
             if idx >= 0:
@@ -3418,7 +3327,7 @@ class MainWindow(QMainWindow):
 
         # Flight Location
         form_layout.addWidget(QLabel("Enter Flight Location:"), 2, 0)
-        last_flight_location = self.settings_obj.value("last_flight_location")
+        last_flight_location = self.settings_obj.last_flight_location
         self.flight_location_input = QLineEdit(last_flight_location) 
         self.flight_location_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         
@@ -3554,14 +3463,14 @@ class MainWindow(QMainWindow):
         self.progress_display_dialog.show()
         
     def get_valid_resolutions_for_drone(self, drone_name):
-        value = self.settings_obj.value("drone_settings")
+        value = self.settings_obj.stored(Key.DRONE_SETTINGS)
         if not value:
             return []
 
         try:
             drone_data = json.loads(value)
             if drone_name in drone_data and "Resolution" in drone_data[drone_name]:
-                return [eval(res) for res in drone_data[drone_name]["Resolution"].keys()]
+                return [parse_resolution_key(res) for res in drone_data[drone_name]["Resolution"].keys()]
         except Exception as e:
             logger.error(f"Error loading drone resolutions: {e}")
             return []
@@ -3598,8 +3507,8 @@ class MainWindow(QMainWindow):
             item.setText(item.text().replace('🔎 ', '').replace('✅ ', ''))
 
         # Save last flight location and last selected drone model
-        self.settings_obj.setValue("last_flight_location", self.flight_location_input.text())
-        self.settings_obj.setValue("last_drone_type", self.drone_select.currentText())
+        self.settings_obj.last_flight_location = self.flight_location_input.text()
+        self.settings_obj.last_drone_type = self.drone_select.currentText()
 
         self.video_queue = [self.video_list.item(i, 0).data(Qt.ItemDataRole.UserRole) for i in range(self.video_list.rowCount())]
         self.current_video_index = 0
@@ -4831,7 +4740,7 @@ class MainWindow(QMainWindow):
         self.review_splitter.setStretchFactor(0, 3)
         self.review_splitter.setStretchFactor(1, 2)
         layout.addWidget(self.review_splitter, 1)
-        saved_split = self.settings_obj.value(self.REVIEW_SPLITTER_KEY)
+        saved_split = self.settings_obj.review_splitter_state
         self._review_split_ready = (isinstance(saved_split, QByteArray) and not saved_split.isEmpty()
                                     and self.review_splitter.restoreState(saved_split))
 
@@ -4902,7 +4811,7 @@ class MainWindow(QMainWindow):
             "Lowest confidence first puts the tracks the model is least sure about at the top.\n"
             "Original order lists tracks by video, as they were saved."
         )
-        saved_order = self.settings_obj.value("review_order", rs.DEFAULT_REVIEW_ORDER)
+        saved_order = self.settings_obj.review_order
         order_index = self.review_order_combo.findData(saved_order)
         self.review_order_combo.setCurrentIndex(order_index if order_index >= 0 else 0)
         self.review_order_combo.currentIndexChanged.connect(self._on_review_order_changed)
@@ -5054,8 +4963,8 @@ class MainWindow(QMainWindow):
         # re-encoding anything. Visibility choices persist across sessions. All three
         # (show boxes, show confidence, box color) live behind the gear button added at
         # the right end of this row (see _open_overlay_settings).
-        self.show_boxes = self.settings_obj.value("review_show_boxes", "1") == "1"
-        self.show_confidence = self.settings_obj.value("review_show_confidence", "1") == "1"
+        self.show_boxes = self.settings_obj.review_show_boxes
+        self.show_confidence = self.settings_obj.review_show_confidence
 
         self.frame_slider = QSlider(Qt.Orientation.Horizontal)
         self.frame_slider.setMinimum(0)
@@ -5100,13 +5009,13 @@ class MainWindow(QMainWindow):
     @property
     def playback_speed(self):
         try:
-            return float(self.settings_obj.value("playback_speed", str(DEFAULT_PLAYBACK_SPEED)))
+            return self.settings_obj.playback_speed
         except (TypeError, ValueError):
             return DEFAULT_PLAYBACK_SPEED
 
     def set_playback_speed(self, multiplier):
         """Apply and persist a playback rate so it sticks across detections and sessions."""
-        self.settings_obj.setValue("playback_speed", str(multiplier))
+        self.settings_obj.playback_speed = multiplier
         self.frame_player.set_speed(multiplier)
 
     def cycle_playback_speed(self):
@@ -5177,21 +5086,21 @@ class MainWindow(QMainWindow):
 
     def _on_show_boxes_toggled(self, checked):
         self.show_boxes = bool(checked)
-        self.settings_obj.setValue("review_show_boxes", "1" if checked else "0")
+        self.settings_obj.review_show_boxes = checked
         self.frame_player.set_boxes_visible(self.show_boxes)
 
     def _on_show_confidence_toggled(self, checked):
         self.show_confidence = bool(checked)
-        self.settings_obj.setValue("review_show_confidence", "1" if checked else "0")
+        self.settings_obj.review_show_confidence = checked
         self.frame_player.set_confidence_visible(self.show_confidence)
 
     def _pick_box_color(self, swatch=None):
         color = QColorDialog.getColor(self._review_box_color(), self, "Bounding Box Color")
         if color.isValid():
-            self.settings_obj.setValue(
-                "annotation_color", f"{color.red()},{color.green()},{color.blue()}")
+            self.settings_obj.set(
+                Key.ANNOTATION_COLOR, f"{color.red()},{color.green()},{color.blue()}")
             # Drop the old overlay-only key so it cannot drift from Settings again.
-            self.settings_obj.remove("review_box_color")
+            self.settings_obj.remove(Key.REVIEW_BOX_COLOR)
             if swatch is not None:
                 self._style_color_swatch(swatch)
             self.frame_player.set_box_color(color)
@@ -5427,10 +5336,10 @@ class MainWindow(QMainWindow):
         # for legacy CSVs.
         if getattr(self, "reviewing_history", False):
             exp_drone, initial_altitude = self._current_experiment_drone_altitude()
-            initial_drone = exp_drone or (self.settings_obj.value("last_drone_type") or None)
+            initial_drone = exp_drone or (self.settings_obj.last_drone_type or None)
         else:
             initial_drone = (self.drone_select.currentText()
-                             or self.settings_obj.value("last_drone_type") or None)
+                             or self.settings_obj.last_drone_type or None)
             try:
                 initial_altitude = float(self.altitude_input.text())
             except (TypeError, ValueError):
@@ -5759,7 +5668,7 @@ class MainWindow(QMainWindow):
         return value if value in rs.REVIEW_ORDERS else rs.DEFAULT_REVIEW_ORDER
 
     def _on_review_order_changed(self, _index=None):
-        self.settings_obj.setValue("review_order", self._review_order())
+        self.settings_obj.review_order = self._review_order()
         # Pending (unsaved) label edits live in historical_label_changes, keyed by track,
         # so re-rendering in the new order keeps them.
         self.render_historical_experiments()
@@ -6482,7 +6391,7 @@ class MainWindow(QMainWindow):
         pass
 
     def _auto_upload_enabled(self):
-        return str(self.settings_obj.value("enable_auto_upload", "false")).lower() == "true"
+        return self.settings_obj.enable_auto_upload
 
     def _show_saved_and_upload_step(self, changed_experiments=()):
         """After Confirm Detections: say where results were saved, and offer upload
@@ -6546,14 +6455,12 @@ class MainWindow(QMainWindow):
         self.resized.emit()
 
     # --- Window size/position (audit A1) and HiDPI logo (A4) ------------------
-    WINDOW_GEOMETRY_KEY = "window/geometry"
-    REVIEW_SPLITTER_KEY = "window/review_splitter"
 
     def _restore_window_geometry(self):
         """Reopen where the user left the window; on first launch size it from the
         screen it opens on (was a fixed 1000x800 at 100,100, taller than a 768 px
         laptop's usable height)."""
-        saved = self.settings_obj.value(self.WINDOW_GEOMETRY_KEY)
+        saved = self.settings_obj.window_geometry
         if isinstance(saved, QByteArray) and not saved.isEmpty() and self.restoreGeometry(saved):
             return
         screen = self.screen() or QApplication.primaryScreen()
@@ -6568,9 +6475,9 @@ class MainWindow(QMainWindow):
 
     def _save_window_state(self):
         try:
-            self.settings_obj.setValue(self.WINDOW_GEOMETRY_KEY, self.saveGeometry())
+            self.settings_obj.window_geometry = self.saveGeometry()
             if getattr(self, "_review_split_ready", False):
-                self.settings_obj.setValue(self.REVIEW_SPLITTER_KEY, self.review_splitter.saveState())
+                self.settings_obj.review_splitter_state = self.review_splitter.saveState()
         except Exception as e:  # never block quitting over a preference
             logger.warning(f"Could not save window state: {e}")
 
@@ -6817,7 +6724,7 @@ class FramePlayer(QLabel):
 
     def __init__(self, settings_obj=None, parent=None):
         super().__init__(parent)
-        self.settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
+        self.settings_obj = AppSettings.wrap(settings_obj)
         self._movie = None
         self.setScaledContents(False)
         # Fill the parent stack like ZoomableFrameView; image fits inside via KeepAspectRatio.
@@ -7137,7 +7044,7 @@ class FramePlayer(QLabel):
 
         # Very short clips look jittery animated; show the center frame instead
         # (mirrors set_gif's playback_min_frames behavior).
-        playback_min_frames = int(self.settings_obj.value("playback_min_frames"))
+        playback_min_frames = self.settings_obj.playback_min_frames
         if 0 < len(frames) < playback_min_frames:
             mid_index = len(frames) // 2
             mid = frames[mid_index]
@@ -7167,7 +7074,7 @@ class FramePlayer(QLabel):
         frame_count = movie.frameCount()
 
         # Very short animations look jittery; show only the center frame instead.
-        playback_min_frames = int(self.settings_obj.value("playback_min_frames"))
+        playback_min_frames = self.settings_obj.playback_min_frames
         if 0 < frame_count < playback_min_frames:
             middle_index = frame_count // 2
             if movie.jumpToFrame(middle_index):
@@ -7298,7 +7205,7 @@ class HeadlessVideoProcessor(VideoProcessingWorker):
         self.video_path = video_path
         self.model = model
         self.output_dir = output_dir
-        self.detection_threshold = float(self.settings_obj.value("confidence_threshold", "0.40"))
+        self.detection_threshold = self.settings_obj.confidence_threshold
         self.drone_settings = get_drone_settings_dict(self.settings_obj)
         self.drone_type = drone_type
         self.altitude = float(altitude)

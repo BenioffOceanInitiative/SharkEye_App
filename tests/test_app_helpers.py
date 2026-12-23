@@ -8,7 +8,7 @@ label_to_yolo_class, and a few neighbours. These tests pinned their behaviour
 src/sharkeye/ (formatting, domain/labels, domain/drones, storage/experiment,
 services/upload); they now import those modules directly, with no Qt.
 
-``ReExportTest`` and ``SettingsHelpersTest`` still need the GUI module (PyQt6 + torch +
+``ReExportTest`` still needs the GUI module (PyQt6 + torch +
 ultralytics, behind tests/qt_isolation.py) and skip without it.
 No network: upload_experiment's HTTP call is mocked.
 """
@@ -29,6 +29,7 @@ sys.path.insert(0, str(HERE.parent / "src"))
 
 import qt_isolation  # noqa: E402
 from sharkeye import formatting as fmt  # noqa: E402
+from sharkeye import settings  # noqa: E402
 from sharkeye.domain import drones, labels  # noqa: E402
 from sharkeye.storage import experiment  # noqa: E402
 from sharkeye.services import upload  # noqa: E402
@@ -153,15 +154,10 @@ class SmallHelpersTest(unittest.TestCase):
 
 # --------------------------------------------------------------------- settings
 class SettingsHelpersTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        global app
-        app = _app()
-
     def test_ensure_app_settings_seeds_defaults(self):
-        s = app.ensure_app_settings(FakeSettings())
+        s = settings.ensure_app_settings(FakeSettings())
         v = s.values
-        self.assertEqual(json.loads(v["drone_settings"]), app.DEFAULT_DRONE_SETTINGS)
+        self.assertEqual(json.loads(v["drone_settings"]), drones.DEFAULT_DRONE_SETTINGS)
         self.assertEqual(v["confidence_threshold"], "0.40")
         self.assertEqual(v["min_frames"], "5")
         self.assertEqual(v["playback_min_frames"], "5")
@@ -172,27 +168,27 @@ class SettingsHelpersTest(unittest.TestCase):
 
     def test_ensure_app_settings_keeps_existing(self):
         s = FakeSettings(confidence_threshold="0.7", min_frames="9")
-        app.ensure_app_settings(s)
+        settings.ensure_app_settings(s)
         self.assertEqual(s.values["confidence_threshold"], "0.7")
         self.assertEqual(s.values["min_frames"], "9")
 
     def test_get_drone_settings_dict(self):
-        self.assertEqual(app.get_drone_settings_dict(FakeSettings()), app.DEFAULT_DRONE_SETTINGS)
+        self.assertEqual(settings.get_drone_settings_dict(FakeSettings()), drones.DEFAULT_DRONE_SETTINGS)
         custom = {"X": {"Resolution": {"(1, 2)": 0.5}}}
-        self.assertEqual(app.get_drone_settings_dict(FakeSettings(drone_settings=json.dumps(custom))),
+        self.assertEqual(settings.get_drone_settings_dict(FakeSettings(drone_settings=json.dumps(custom))),
                          custom)
 
     def test_detection_labels_round_trip_and_fallbacks(self):
         s = FakeSettings()
-        self.assertEqual(app.get_detection_labels(s), labels.DEFAULT_DETECTION_LABELS)
-        app.save_detection_labels(s, ["A", "B"])
-        self.assertEqual(app.get_detection_labels(s), ["A", "B"])
+        self.assertEqual(settings.get_detection_labels(s), labels.DEFAULT_DETECTION_LABELS)
+        settings.save_detection_labels(s, ["A", "B"])
+        self.assertEqual(settings.get_detection_labels(s), ["A", "B"])
         for bad in ("not json", "[]", '{"a": 1}', "[1, 2]"):
             with self.subTest(bad=bad):
-                self.assertEqual(app.get_detection_labels(FakeSettings(detection_labels=bad)),
+                self.assertEqual(settings.get_detection_labels(FakeSettings(detection_labels=bad)),
                                  labels.DEFAULT_DETECTION_LABELS)
         # The returned default is a copy, not the module constant.
-        got = app.get_detection_labels(FakeSettings())
+        got = settings.get_detection_labels(FakeSettings())
         got.append("Z")
         self.assertNotIn("Z", labels.DEFAULT_DETECTION_LABELS)
 
@@ -485,19 +481,31 @@ class UploadExperimentTest(TmpDirTest):
 class ReExportTest(unittest.TestCase):
     """sharkeye_app still exposes every moved helper, as the very same object."""
 
+    MOVED = {
+        fmt: ["format_time", "_csv_value_is_empty", "_strip_status_emoji"],
+        labels: ["DEFAULT_DETECTION_LABELS", "YOLO_CLASS_NAMES", "label_to_yolo_class"],
+        drones: ["add_drone_to_settings", "DEFAULT_DRONE_SETTINGS"],
+        experiment: ["validate_experiment_folder", "validate_experiment_date",
+                     "format_experiment_date", "get_experiment_video_names", "add_experiment_info",
+                     "EXPERIMENT_NOTE_FILENAME", "get_experiment_note_path",
+                     "default_experiment_note", "read_experiment_note", "write_experiment_note",
+                     "build_experiment_display_name", "_remove_partial_video_outputs"],
+        settings: ["ensure_app_settings", "get_drone_settings_dict", "get_detection_labels",
+                   "save_detection_labels"],
+        upload: ["UPLOAD_FOLDERS", "UPLOAD_IMAGE_MAX_W", "UPLOAD_IMAGE_MAX_H", "UPLOAD_API_URL",
+                 "UPLOAD_STATE_FILE", "UPLOAD_TIMEOUT_S", "UPLOAD_MAX_ATTEMPTS",
+                 "UPLOAD_BACKOFF_BASE_S", "_downscale_image_bytes", "refresh_yolo_labels_from_csv",
+                 "add_experiment_to_zip", "_utc_now_iso", "read_upload_state",
+                 "write_upload_state", "experiment_fingerprint", "pending_upload_experiments",
+                 "upload_experiment"],
+    }
+
     def test_moved_names_are_reexported(self):
         app = _app()
-        for mod in (fmt, labels, drones, experiment, upload):
-            for name in dir(mod):
-                if name.startswith("__") or name in ("logger", "write_detections_csv"):
-                    continue
-                obj = getattr(mod, name)
-                if getattr(obj, "__module__", mod.__name__) != mod.__name__ and not name.isupper():
-                    continue  # an import into that module, not something it defines
-                if isinstance(obj, type(json)):
-                    continue  # modules imported there
+        for mod, names in self.MOVED.items():
+            for name in names:
                 with self.subTest(module=mod.__name__, name=name):
-                    self.assertIs(getattr(app, name), obj)
+                    self.assertIs(getattr(app, name), getattr(mod, name))
 
     def test_write_detections_csv_wrapper_keeps_signature(self):
         import inspect

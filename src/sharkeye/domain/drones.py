@@ -3,7 +3,45 @@
 ``settings_obj`` is anything with QSettings' ``value``/``setValue``; this module never
 imports Qt.
 """
+import ast
 import json
+import math
+
+# Drone -> resolution -> horizontal FOV (radians): the built-in map, seeded into the
+# settings on first launch. Resolution keys are the string "(width, height)".
+DEFAULT_DRONE_SETTINGS = {
+    "Mavic 2 Pro": {
+        "Resolution": {
+            "(2688, 1512)": math.radians(73)
+        }
+    },
+    "Air 2S": {
+        "Resolution": {
+            "(2688, 1512)": math.radians(63.5),
+            "(5472, 3078)": math.radians(82.9)
+        }
+    }
+}
+
+
+def resolution_key(width, height):
+    """The drone-map key for a resolution: "(width, height)"."""
+    return f"({width}, {height})"
+
+
+def parse_resolution_key(key):
+    """(width, height) from a stored "(width, height)" key, without eval().
+
+    Accepts what eval() of the stored keys used to (a 2-item tuple/list of numbers) and
+    raises ValueError on anything else."""
+    try:
+        value = ast.literal_eval(str(key).strip())
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
+        raise ValueError(f"not a resolution key: {key!r}") from e
+    if (not isinstance(value, (tuple, list)) or len(value) != 2
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)):
+        raise ValueError(f"not a resolution key: {key!r}")
+    return value[0], value[1]
 
 
 def add_drone_to_settings(settings_obj, drone_name, width, height, fov_input):
@@ -29,13 +67,14 @@ def add_drone_to_settings(settings_obj, drone_name, width, height, fov_input):
     except ValueError:
         return "FOV must be a positive number (in radians)."
 
-    value = settings_obj.value("drone_settings")
+    from sharkeye.settings import Key  # here: sharkeye.settings imports this module
+    value = settings_obj.value(Key.DRONE_SETTINGS)
     try:
         drone_settings = json.loads(value) if value else {}
     except (json.JSONDecodeError, TypeError):
         drone_settings = {}
 
-    res_key = f"({width}, {height})"
+    res_key = resolution_key(width, height)
     drone_settings.setdefault(drone_name, {}).setdefault("Resolution", {})[res_key] = fov_rad
-    settings_obj.setValue("drone_settings", json.dumps(drone_settings))
+    settings_obj.setValue(Key.DRONE_SETTINGS, json.dumps(drone_settings))
     return None

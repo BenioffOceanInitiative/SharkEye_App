@@ -19,6 +19,7 @@ import requests
 import review_status as rs
 from log_config import get_logger
 from utility import get_results_dir
+from sharkeye.config import UPLOAD_API_URL  # noqa: F401 (re-exported)
 from sharkeye.domain.labels import label_to_yolo_class
 from sharkeye.formatting import _csv_value_is_empty
 
@@ -143,7 +144,6 @@ def add_experiment_to_zip(zipf, experiment_dir, folders=UPLOAD_FOLDERS):
     return count
 
 
-UPLOAD_API_URL = "https://us-central1-sharkeye-329715.cloudfunctions.net/sharkeye-app-upload"
 
 
 # Small per-experiment record of upload attempts, so a dropped or interrupted upload

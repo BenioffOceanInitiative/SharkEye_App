@@ -26,7 +26,9 @@ from theme import banner_surface_style
 from utility import resource_path
 
 
-TUTORIAL_SETTING_KEY = "tutorial_completed"
+from sharkeye.settings import AppSettings, Key
+
+TUTORIAL_SETTING_KEY = Key.TUTORIAL_COMPLETED
 # Testing: show welcome + guided tour on every app launch.
 FORCE_TUTORIAL_FOR_TESTING = False
 
@@ -184,15 +186,13 @@ def _make_logo_banner() -> QWidget:
 def tutorial_completed(settings_obj: QSettings | None = None) -> bool:
     if FORCE_TUTORIAL_FOR_TESTING:
         return False
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
-    return str(settings_obj.value(TUTORIAL_SETTING_KEY, "false")).lower() == "true"
+    return AppSettings.wrap(settings_obj).tutorial_completed
 
 
 def mark_tutorial_completed(settings_obj: QSettings | None = None) -> None:
     if FORCE_TUTORIAL_FOR_TESTING:
         return
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
-    settings_obj.setValue(TUTORIAL_SETTING_KEY, "true")
+    AppSettings.wrap(settings_obj).mark_tutorial_completed()
 
 
 def should_show_tutorial(settings_obj: QSettings | None = None) -> bool:
@@ -414,7 +414,7 @@ class WelcomeDialog(QDialog):
 
     def __init__(self, settings_obj: QSettings | None = None, parent=None):
         super().__init__(parent)
-        self.settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
+        self.settings_obj = AppSettings.wrap(settings_obj)
         self._finished = False
         self.start_tour = False
 
@@ -2194,7 +2194,7 @@ def start_guided_tour(main_window) -> GuidedTour:
 
 def maybe_show_tutorial(parent=None, settings_obj: QSettings | None = None) -> bool:
     """Show welcome popup, then the guided tour unless skipped. Returns True if shown."""
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
+    settings_obj = AppSettings.wrap(settings_obj)
     if not should_show_tutorial(settings_obj):
         return False
     dialog = WelcomeDialog(settings_obj=settings_obj, parent=parent)
