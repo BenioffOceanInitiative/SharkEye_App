@@ -24,8 +24,8 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QProgressBar, QStackedWidget, QSizePolicy, QMessageBox, QDialog, QLayout, 
                              QTableWidget, QTableWidgetItem, QDialogButtonBox, QLineEdit, QTreeWidget, 
                              QTreeWidgetItem, QFormLayout, QHeaderView, QCheckBox, QStackedLayout, QColorDialog,
-                             QSlider, QMenuBar)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
+                             QSlider, QMenuBar, QSplitter, QScrollArea)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QSettings, QSize, QRect, QPoint, QByteArray, QRunnable, QThreadPool, QEventLoop, qInstallMessageHandler, QUrl
 from PyQt6.QtGui import QImage, QPixmap, QColor, QIcon, QDoubleValidator, QIntValidator, QMovie, QPainter, QPen, QPalette, QDesktopServices, QShortcut, QKeySequence  # TODO: remove QPalette — unused (moved to theme.py)
 from PyQt6.QtSvg import QSvgRenderer  # TODO: remove — unused (moved to theme.py colored_svg_icon)
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -431,13 +431,34 @@ class QComboBox(QComboBox):
     # def _save_previous_text(self):
     #     self.previous_text = self.currentText()
 
+def settings_action_row(*buttons):
+    """The Save/Reset row every Settings page ends with: right-aligned, equal widths,
+    Reset before Save, Save as the default button (audit A6; each page used to build
+    its own row, with widths from 105 to 490 px)."""
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 8, 0, 0)
+    row.addStretch(1)
+    width = max(b.sizeHint().width() for b in buttons) if buttons else 0
+    for button in buttons:
+        button.setMinimumWidth(max(width, 110))
+        if button.text() == "Save":
+            button.setDefault(True)
+        row.addWidget(button)
+    return row
+
+
 class SettingsDialog(QDialog):
     settings_updated = pyqtSignal()
 
-    def __init__(self, settings_obj):
-        super().__init__()
+    def __init__(self, settings_obj, parent=None):
+        # Parented, so it opens centred over the main window, is modal to it and has
+        # no taskbar entry of its own (was parentless at a fixed 100,100; audit A6).
+        super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setGeometry(100, 100, 800, 500)
+        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 800, 500)
+        self.setMinimumSize(560, 360)
+        self.resize(min(860, avail.width() - 40), min(540, avail.height() - 40))
         self.settings_obj = settings_obj
         
         main_layout = QHBoxLayout(self)
@@ -452,7 +473,9 @@ class SettingsDialog(QDialog):
         self.category_list.addItem("Accessibility")
         self.category_list.addItem("Playback Settings")
         self.category_list.addItem("Processing Device")
-        self.category_list.setFixedWidth(150)
+        self.category_list.setFixedWidth(170)
+        # Rows as tall as the rest of the app's lists (were ~15 px).
+        self.category_list.setStyleSheet("QListWidget::item { padding: 6px 4px; }")
         self.category_list.currentRowChanged.connect(self.switch_category)
         main_layout.addWidget(self.category_list)
 
@@ -466,14 +489,24 @@ class SettingsDialog(QDialog):
         self.accessibility_page = AccessibilityPage(self.settings_obj)
         self.playback_settings_page = PlaybackSettingsPage(self.settings_obj)
         self.processing_device_page = ProcessingDevicePage(self.settings_obj)
-        self.pages.addWidget(self.drone_settings_page)
-        self.pages.addWidget(self.historical_settings_page)
-        self.pages.addWidget(self.confidence_settings_page)
-        self.pages.addWidget(self.detection_labels_page)
-        self.pages.addWidget(self.cloud_feature_page)
-        self.pages.addWidget(self.accessibility_page)
-        self.pages.addWidget(self.playback_settings_page)
-        self.pages.addWidget(self.processing_device_page)
+        self.page_widgets = [
+            self.drone_settings_page,
+            self.historical_settings_page,
+            self.confidence_settings_page,
+            self.detection_labels_page,
+            self.cloud_feature_page,
+            self.accessibility_page,
+            self.playback_settings_page,
+            self.processing_device_page,
+        ]
+        # Each page scrolls instead of being squeezed when the dialog is small or the
+        # system font is large (audit A10).
+        for page in self.page_widgets:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidget(page)
+            self.pages.addWidget(scroll)
 
         main_layout.addWidget(self.pages)
         self.setLayout(main_layout)
@@ -482,8 +515,9 @@ class SettingsDialog(QDialog):
 
     def switch_category(self, index):
         self.pages.setCurrentIndex(index)
-        if self.pages.currentWidget() in (self.cloud_feature_page, self.historical_settings_page):
-            self.pages.currentWidget().populate_experiment_table()
+        page = self.page_widgets[index] if 0 <= index < len(self.page_widgets) else None
+        if page in (self.cloud_feature_page, self.historical_settings_page):
+            page.populate_experiment_table()
 
     def closeEvent(self, event):
         self.drone_settings_page.save_settings()
@@ -1045,13 +1079,12 @@ class ConfidencePage(QWidget):
         self.confidence_threshold = self.settings_obj.value("confidence_threshold")
         self.min_frames = self.settings_obj.value("min_frames")
 
-        form_layout = QGridLayout(self)
-
-        # Tighten spacing and margins
-        form_layout.setContentsMargins(10, 10, 10, 10)  # (left, top, right, bottom)
-        form_layout.setVerticalSpacing(4)
-        form_layout.setHorizontalSpacing(6)
-        form_layout.setAlignment(Qt.AlignmentFlag.AlignTop)  # Align the layout to the top
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(10, 10, 10, 10)
+        form_layout = QGridLayout()
+        form_layout.setVerticalSpacing(6)
+        form_layout.setHorizontalSpacing(8)
+        form_layout.setColumnStretch(1, 1)
 
         # Input fields
         self.confidence_input = QLineEdit(self.confidence_threshold)
@@ -1070,13 +1103,12 @@ class ConfidencePage(QWidget):
         # Add widgets
         form_layout.addWidget(QLabel("Enter Confidence Threshold:"), 0, 0)
         form_layout.addWidget(self.confidence_input, 0, 1)
-        form_layout.addWidget(QLabel("Minimum Frames:"), 1, 0)
+        # Not "Minimum Frames:": Playback Settings has a different setting by that name.
+        form_layout.addWidget(QLabel("Minimum frames for a detection:"), 1, 0)
         form_layout.addWidget(self.min_frames_input, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
-
-        # Optional: shrink to fit contents
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        page_layout.addLayout(form_layout)
+        page_layout.addStretch(1)
+        page_layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def on_save(self):
         conf_text = self.confidence_input.text().strip()
@@ -1096,10 +1128,10 @@ class ConfidencePage(QWidget):
         try:
             min_val = int(min_text)
         except ValueError:
-            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for Minimum Frames.")
+            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for minimum frames for a detection.")
             return
         if min_val < 1:
-            QMessageBox.warning(self, "Invalid Range", "Minimum Frames must be >= 1.")
+            QMessageBox.warning(self, "Invalid Range", "Minimum frames for a detection must be >= 1.")
             return
 
         self.settings_obj.setValue("confidence_threshold", f"{conf_val:.2f}")
@@ -1111,7 +1143,7 @@ class ConfidencePage(QWidget):
         self.settings_obj.setValue("min_frames", "5")
         self.confidence_input.setText(self.settings_obj.value("confidence_threshold"))
         self.min_frames_input.setText(self.settings_obj.value("min_frames"))
-        QMessageBox.information(self, "Reset", "Confidence threshold reset to 0.40 and Minimum Frames reset to 5")
+        QMessageBox.information(self, "Reset", "Confidence threshold reset to 0.40 and Minimum frames for a detection reset to 5")
 
 
 class PlaybackSettingsPage(QWidget):
@@ -1122,7 +1154,6 @@ class PlaybackSettingsPage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         description = QLabel(
             "Minimum frame count for playback: animations with fewer frames than this value "
@@ -1151,15 +1182,14 @@ class PlaybackSettingsPage(QWidget):
         save_btn.clicked.connect(self.on_save)
         reset_btn.clicked.connect(self.on_reset)
 
-        form_layout.addWidget(QLabel("Minimum Frames:"), 0, 0)
+        form_layout.setColumnStretch(1, 1)
+        form_layout.addWidget(QLabel("Minimum frames to animate:"), 0, 0)
         form_layout.addWidget(self.playback_min_frames_input, 0, 1)
         form_layout.addWidget(QLabel("Default Speed:"), 1, 0)
         form_layout.addWidget(self.playback_speed_combo, 1, 1)
-        form_layout.addWidget(reset_btn, 2, 0)
-        form_layout.addWidget(save_btn, 2, 1)
         layout.addLayout(form_layout)
-
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        layout.addStretch(1)
+        layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def _select_speed(self, value):
         try:
@@ -1174,10 +1204,10 @@ class PlaybackSettingsPage(QWidget):
         try:
             min_val = int(text)
         except ValueError:
-            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for Minimum Frames.")
+            QMessageBox.warning(self, "Invalid Input", "Please enter an integer for minimum frames to animate.")
             return
         if min_val < 1:
-            QMessageBox.warning(self, "Invalid Range", "Minimum Frames must be >= 1.")
+            QMessageBox.warning(self, "Invalid Range", "Minimum frames to animate must be >= 1.")
             return
 
         self.settings_obj.setValue("playback_min_frames", str(min_val))
@@ -1210,7 +1240,6 @@ class ProcessingDevicePage(QWidget):
         self.settings_obj = settings_obj
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         description = QLabel(
             "Which processor runs the detection and measurement models.\n\n"
@@ -1237,11 +1266,12 @@ class ProcessingDevicePage(QWidget):
         saved = str(self.settings_obj.value("processing_device", "auto") or "auto")
         index = self.combo.findData(saved)
         self.combo.setCurrentIndex(index if index >= 0 else 0)
-        row.addWidget(self.combo)
+        row.addWidget(self.combo, 1)
+        layout.addLayout(row)
         save_btn = QPushButton("Save")
         save_btn.clicked.connect(self.on_save)
-        row.addWidget(save_btn)
-        layout.addLayout(row)
+        layout.addStretch(1)
+        layout.addLayout(settings_action_row(save_btn))
         self.refresh_current()
 
     def refresh_current(self):
@@ -1299,7 +1329,7 @@ class DetectionLabelsPage(QWidget):
 
         reset_btn = QPushButton("Reset to Default")
         reset_btn.clicked.connect(self.reset_to_default)
-        layout.addWidget(reset_btn)
+        layout.addLayout(settings_action_row(reset_btn))
 
         self.refresh_list()
 
@@ -1407,10 +1437,11 @@ class AccessibilityPage(QWidget):
         self.text_thickness = int(self.settings_obj.value("text_thickness", "2"))
         self.text_scale = float(self.settings_obj.value("text_scale", "2.0"))
 
-        outer_layout = QHBoxLayout(self)
-        outer_layout.setContentsMargins(10, 10, 10, 10)
+        page_layout = QVBoxLayout(self)
+        page_layout.setContentsMargins(10, 10, 10, 10)
+        outer_layout = QHBoxLayout()
         outer_layout.setSpacing(16)
-        outer_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        page_layout.addLayout(outer_layout)
 
         form_layout = QGridLayout()
         form_layout.setVerticalSpacing(10)
@@ -1420,7 +1451,8 @@ class AccessibilityPage(QWidget):
         # Color picker for annotation color
         color_label = QLabel("Annotation Color (RGB):")
         self.color_button = QPushButton()
-        self.color_button.setFixedSize(80, 30)
+        self.color_button.setFixedHeight(30)
+        self.color_button.setMinimumWidth(80)
         self.update_color_button()
         self.color_button.clicked.connect(self.pick_color)
         form_layout.addWidget(color_label, 0, 0)
@@ -1454,9 +1486,8 @@ class AccessibilityPage(QWidget):
         save_btn.clicked.connect(self.on_save)
         reset_btn.clicked.connect(self.on_reset)
 
-        form_layout.addWidget(reset_btn, 4, 0)
-        form_layout.addWidget(save_btn, 4, 1)
-        outer_layout.addLayout(form_layout)
+        form_layout.setColumnStretch(1, 1)
+        outer_layout.addLayout(form_layout, 1)
 
         # Live preview so the numeric fields stop being a guessing game — it is drawn
         # with the same cv2 calls the clip exporter uses, so what you see here is what
@@ -1477,7 +1508,8 @@ class AccessibilityPage(QWidget):
         self.text_scale_input.textChanged.connect(self.update_preview)
         self.update_preview()
 
-        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Maximum)
+        page_layout.addStretch(1)
+        page_layout.addLayout(settings_action_row(reset_btn, save_btn))
 
     def _current_preview_values(self):
         """Read the live field values, falling back to the last saved ones while a field
@@ -2703,6 +2735,30 @@ class VideoProcessingWorker(QObject):
         write_detections_csv(tracks, output_dir, tracker, **self._csv_context())
 
 
+class VideoQueueTable(QTableWidget):
+    """The Home video queue: a QTableWidget that shows a hint while it is empty."""
+
+    EMPTY_HINT = "No videos yet.\nClick Select Video(s) to add drone footage."
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.rowCount() == 0:
+            painter = QPainter(self.viewport())
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            painter.drawText(self.viewport().rect(), Qt.AlignmentFlag.AlignCenter, self.EMPTY_HINT)
+            painter.end()
+
+
+# Accent for the one primary action on a screen (Home: Process Videos). Palette-relative,
+# so it follows the light/dark theme and the OS accent colour.
+PRIMARY_BUTTON = (
+    "QPushButton#primaryAction { background: palette(highlight); color: palette(highlighted-text);"
+    " border: none; border-radius: 5px; padding: 6px 16px; font-weight: 600; }"
+    "QPushButton#primaryAction:disabled { background: palette(button); color: palette(mid);"
+    " border: 1px solid palette(mid); }"
+)
+
+
 class DraggableListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2994,12 +3050,12 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SharkEye")
-        self.setGeometry(100, 100, 1000, 800)
         self.setMinimumWidth(900)
 
         warn_on_libav_collision()
         self.initialize_settings()
         self.init_ui()
+        self._restore_window_geometry()
         self.init_attributes()
         self.setup_signal_handlers()
 
@@ -3058,7 +3114,7 @@ class MainWindow(QMainWindow):
                 combo.blockSignals(False)
 
     def load_drone_settings(self):
-        settings_dialog = SettingsDialog(self.settings_obj)
+        settings_dialog = SettingsDialog(self.settings_obj, self)
         settings_dialog.settings_updated.connect(self.update_available_drones)
         settings_dialog.detection_labels_page.labels_updated.connect(self.refresh_label_combos)
         settings_dialog.exec()
@@ -3173,7 +3229,17 @@ class MainWindow(QMainWindow):
         """Update progress_status and the progress status label when present."""
         self.progress_status = status if status else None
         if getattr(self, "progress_status_label", None) is not None:
-            self.progress_status_label.setText(status or "")
+            self.progress_status_label.setText(self._progress_status_text(status))
+
+    def _progress_status_text(self, status):
+        """Prefix the status with which video is running ("Video 2 of 5 · name"), so a
+        batch run says where it is (audit A5)."""
+        queue = getattr(self, "video_queue", None) or []
+        index = getattr(self, "current_video_index", 0)
+        if not status or not getattr(self, "is_processing", False) or not 0 <= index < len(queue):
+            return status or ""
+        name = os.path.basename(queue[index])
+        return f"Video {index + 1} of {len(queue)} · {name} — {status}"
 
     def init_ui(self):
         self.central_widget = QWidget()
@@ -3375,18 +3441,10 @@ class MainWindow(QMainWindow):
         logo_label.setScaledContents(False)
         logo_label.setFixedHeight(40)
     
-        logo_path = resource_path('assets/images/logo-white.png')
-        
-        pixmap = QPixmap(logo_path)
-        dpr = logo_label.devicePixelRatioF()
-
-        pixmap = pixmap.scaledToHeight(
-            int(40 * dpr),
-            Qt.TransformationMode.SmoothTransformation
-        )
-        pixmap.setDevicePixelRatio(dpr)
-
-        logo_label.setPixmap(pixmap)
+        self._logo_label = logo_label
+        self._logo_source = QPixmap(resource_path('assets/images/logo-white.png'))
+        self._logo_dpr = None
+        self._refresh_logo()
 
         # Right button (exposed as attribute for later connections)
         self.banner_right_button = self._make_banner_button(
@@ -3568,48 +3626,53 @@ class MainWindow(QMainWindow):
                                                   max(self.drone_select.count() - 2, 0)))
         self._last_drone_index = self.drone_select.currentIndex()
 
-    def setup_home_page(self):
-        layout = QVBoxLayout(self.home_widget)
+    # Widest the Home form grows; beyond this the column stays centred (audit A3).
+    HOME_MAX_CONTENT_WIDTH = 860
 
-        # Select Video(s) button
+    def setup_home_page(self):
+        # A centred column with a maximum width: on a wide window the inputs no longer
+        # stretch to 1800+ px and the video list, not empty space, takes the height.
+        outer = QHBoxLayout(self.home_widget)
+        outer.setContentsMargins(0, 12, 0, 0)
+        column = QWidget()
+        column.setMaximumWidth(self.HOME_MAX_CONTENT_WIDTH)
+        column.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        outer.addStretch(1)
+        outer.addWidget(column, 100)
+        outer.addStretch(1)
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        # Select Video(s) and Remove All side by side
+        select_row = QHBoxLayout()
         self.select_videos_button = QPushButton("Select Video(s)")
         self.select_videos_button.clicked.connect(self.select_videos)
-        # self.select_videos_button.clicked.connect(self.update_remove_buttons)
-        # self.select_videos_button.setAlignment(Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(self.select_videos_button)
+        select_row.addWidget(self.select_videos_button, 1)
 
-        # Remove buttons in horizontal layout
-        remove_layout = QHBoxLayout()
         self.remove_all_button = QPushButton("Remove All Videos")
         self.remove_all_button.clicked.connect(self.remove_all_videos)
         self.remove_all_button.setEnabled(False)  # Initially disabled
         self.remove_all_button.setVisible(False)  # Only shown once videos are selected
-        remove_layout.addWidget(self.remove_all_button)
-        layout.addLayout(remove_layout)
+        select_row.addWidget(self.remove_all_button)
+        layout.addLayout(select_row)
 
-        self.video_list = QTableWidget()
+        self.video_list = VideoQueueTable()
         self.video_list.setShowGrid(False)
-        self.video_list.setMaximumHeight(250)
         self.video_list.verticalHeader().setVisible(False)
         self.video_list.horizontalHeader().setVisible(False)
         self.video_list.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.video_list.setMinimumHeight(120)
         
         # Set table headers
         self.video_list.setColumnCount(2)
         
-        # self.video_list.rowCountChanged.connect(self.update_remove_buttons)
         self.video_list.updateInternalOrder = self.update_video_order
-        layout.addWidget(self.video_list)
-        # Video added
-        
-        # buttons
-        # add_video_button = QPushButton()
-        # remove_video_button = QPushButton() 
-        # self.video_list.setCellWidget(row_position, 2, combo)
-        # self.historical_items.setItem(row_position, col, cell)
+        # The list takes the free height (was capped at 250 px with a stretch below it).
+        layout.addWidget(self.video_list, 1)
 
         # Drone Dropdown
         form_layout = QGridLayout()
+        form_layout.setColumnStretch(1, 1)
 
         form_layout.addWidget(QLabel("Select Drone Model:"), 0, 0)
         self.drone_select = QComboBox()
@@ -3629,7 +3692,6 @@ class MainWindow(QMainWindow):
         form_layout.addWidget(self.altitude_input, 1, 1)
 
         # Flight Location
-        
         form_layout.addWidget(QLabel("Enter Flight Location:"), 2, 0)
         last_flight_location = self.settings_obj.value("last_flight_location")
         self.flight_location_input = QLineEdit(last_flight_location) 
@@ -3637,18 +3699,19 @@ class MainWindow(QMainWindow):
         
         form_layout.addWidget(self.flight_location_input, 2, 1)
 
+        layout.addSpacing(8)
         layout.addLayout(form_layout)
+        layout.addSpacing(8)
 
-                   
-
-        # Process Videos button
-        process_layout = QVBoxLayout()
+        # Process Videos: the screen's main action, so it is the default, accented button.
         self.process_button = QPushButton("Process Videos")
+        self.process_button.setObjectName("primaryAction")
+        self.process_button.setStyleSheet(PRIMARY_BUTTON)
+        self.process_button.setDefault(True)
+        self.process_button.setMinimumHeight(36)
         self.process_button.clicked.connect(self.toggle_processing)
         self.process_button.setEnabled(False)  # Initially disabled
-        process_layout.addWidget(self.process_button)
-        layout.addLayout(process_layout)
-        layout.addStretch()
+        layout.addWidget(self.process_button)
 
     def toggle_processing(self):
         if not self.flight_location_input.text():
@@ -3695,29 +3758,32 @@ class MainWindow(QMainWindow):
          # Frame display
         self.frame_display = QLabel()
         self.frame_display.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.frame_display.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # A QLabel's minimum size follows its pixmap, and the pixmap is rescaled to the
+        # label's size on every frame, so the dialog could grow but never shrink back.
+        # Ignored + a 1 px minimum lets the layout decide the size (audit A5).
+        self.frame_display.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.frame_display.setMinimumSize(1, 1)
         self.frame_display.hide()
 
         # Progress bar (initially hidden)
         self.progress_bar = QProgressBar()
         self.progress_bar.hide()
-        self.progress_bar.setAlignment(Qt.AlignmentFlag.AlignBottom)
 
         # Progress status bar
         self.progress_status_label = QLabel(self.progress_status or "")
-        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignBottom)
+        self.progress_status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.progress_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.progress_status_label.hide()
 
         # Timer label (initially hidden)
         self.timer_label = QLabel("00:00:00")
-        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        self.timer_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         # self.timer_label.setAlignment()
         self.timer_label.hide()
 
         # Layout for progress information
         self.progress_info = QHBoxLayout()
-        self.progress_info.addWidget(self.progress_status_label)
+        self.progress_info.addWidget(self.progress_status_label, 1)
         self.progress_info.addWidget(self.timer_label)
         # self.progress_info.setSizePolicy(QSizePolicy.Policy.Expanding)
 
@@ -3725,14 +3791,17 @@ class MainWindow(QMainWindow):
         self.cancel_processsing_button = QPushButton("Cancel Processing")
         self.cancel_processsing_button.clicked.connect(self.toggle_processing)
         
-        layout.addWidget(self.frame_display)
+        layout.addWidget(self.frame_display, 1)
         layout.addWidget(self.progress_bar)
         layout.addLayout(self.progress_info)
         # layout.addWidget(self.timer_label)
         layout.addWidget(self.cancel_processsing_button)
 
         dlg.setLayout(layout)
-        dlg.resize(800, 600)
+        # Open at a size that fits the screen (was a fixed 800x600), centred on the window.
+        avail = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        dlg.resize(min(800, int(avail.width() * 0.8)), min(600, int(avail.height() * 0.8)))
+        dlg.move(self.geometry().center() - dlg.rect().center())
 
         def progress_dialog_close_event(event):
             if self.is_processing:
@@ -4575,10 +4644,7 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 logger.error(f"Error creating table row for track: {str(e)}")
 
-        self.detection_list.resizeColumnsToContents()
-        self.detection_list.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.detection_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.detection_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._size_review_columns(self.detection_list)
 
         self.highlight_current_detection()
 
@@ -5003,8 +5069,8 @@ class MainWindow(QMainWindow):
         # can replace the active mask view without opening a separate window.
         self.frame_stack = QStackedWidget()
         self.frame_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.frame_stack.setMinimumWidth(720)       
-        self.frame_stack.setMinimumHeight(405)
+        # 480x270 (16:9) instead of 720x405, so Review fits a 768 px-high laptop (audit A1).
+        self.frame_stack.setMinimumSize(480, 270)
 
         self.frame_player = FramePlayer(self.settings_obj)
         self.frame_player.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -5021,9 +5087,28 @@ class MainWindow(QMainWindow):
         self.frame_stack.addWidget(self.frame_editor)
         self.frame_stack.setCurrentWidget(self.frame_player)
 
-        layout.addWidget(self.frame_stack)
+        # Video + playback on top, track table + actions below, in a splitter the user
+        # can drag; its position is remembered (audit A2: the table was capped at 120 px).
+        review_top = QWidget()
+        review_top_layout = QVBoxLayout(review_top)
+        review_top_layout.setContentsMargins(0, 0, 0, 0)
+        review_top_layout.addWidget(self.frame_stack, 1)
+        self.setup_playback_controls(review_top_layout)
 
-        self.setup_playback_controls(layout)
+        review_bottom = QWidget()
+        review_bottom_layout = QVBoxLayout(review_bottom)
+        review_bottom_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.review_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.review_splitter.setChildrenCollapsible(False)
+        self.review_splitter.addWidget(review_top)
+        self.review_splitter.addWidget(review_bottom)
+        self.review_splitter.setStretchFactor(0, 3)
+        self.review_splitter.setStretchFactor(1, 2)
+        layout.addWidget(self.review_splitter, 1)
+        saved_split = self.settings_obj.value(self.REVIEW_SPLITTER_KEY)
+        self._review_split_ready = (isinstance(saved_split, QByteArray) and not saved_split.isEmpty()
+                                    and self.review_splitter.restoreState(saved_split))
 
         self.box_icon = QSvgWidget(resource_path("assets/images/MdiSharkFinOutline.svg"), parent=self.frame_player)
         self.box_icon.setFixedSize(30, 30)
@@ -5077,10 +5162,9 @@ class MainWindow(QMainWindow):
 
         self.detection_list = QTableWidget()
         self.detection_list.setColumnCount(len(labels))
-        self.detection_list.setMaximumHeight(120)
         self.detection_list.hide()
         self.detection_list.itemSelectionChanged.connect(self.show_selected_detection)
-        layout.addWidget(self.detection_list)
+        review_bottom_layout.addWidget(self.detection_list, 1)
 
         # Review queue controls: order + how many tracks are still unreviewed.
         review_queue_row = QHBoxLayout()
@@ -5105,18 +5189,21 @@ class MainWindow(QMainWindow):
             "marks a track reviewed; only reviewed tracks are used for model training."
         )
         review_queue_row.addWidget(self.unreviewed_count_label)
-        layout.addLayout(review_queue_row)
+        review_bottom_layout.insertLayout(0, review_queue_row)
 
         # Historical items list (initially hidden)
         self.historical_items = QTableWidget()
         self.historical_items.setColumnCount(len(labels))
-        self.historical_items.setMaximumHeight(120)
         self.historical_items.hide()
         self.historical_items.itemSelectionChanged.connect(self.show_historical_gif)
         self.historical_items.itemSelectionChanged.connect(self.set_current_label_combo)
         self.historical_items.itemSelectionChanged.connect(lambda: setattr(self, 'current_detection_index', self.historical_items.currentRow()))
         self.historical_items.setHorizontalHeaderLabels(labels)
-        layout.addWidget(self.historical_items)
+        review_bottom_layout.addWidget(self.historical_items, 1)
+        # At least the header plus ~3 rows stay visible however the splitter is dragged.
+        for table in (self.detection_list, self.historical_items):
+            table.setMinimumHeight(table.horizontalHeader().sizeHint().height()
+                                   + 3 * table.verticalHeader().defaultSectionSize() + 4)
 
         # Export/Upload buttons
         button_layout = QHBoxLayout()
@@ -5131,13 +5218,29 @@ class MainWindow(QMainWindow):
         button_layout.addWidget(self.edit_tracks_button)
         button_layout.addWidget(self.save_changes_button)
         button_layout.addWidget(self.confirm_detections_button)
-        layout.addLayout(button_layout)
+        review_bottom_layout.addLayout(button_layout)
 
         # Finish Review Setup
         self.setup_review_dropdown()
         self.review_dropdown.currentIndexChanged.connect(self.render_historical_experiments)
         self.review_dropdown.currentIndexChanged.connect(self._update_review_dropdown_tooltip)
         self.setup_review_shortcuts()
+
+    REVIEW_LABEL_COLUMN_WIDTH = 160
+
+    def _size_review_columns(self, table):
+        """Video takes the spare width; the short columns hug their contents; Label is a
+        fixed width (audit A8: every column used to Stretch, so "Time" got 325 px while
+        long video names could not grow). Long names are elided in the middle."""
+        header = table.horizontalHeader()
+        table.resizeColumnsToContents()
+        for col in range(table.columnCount()):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(6, self.REVIEW_LABEL_COLUMN_WIDTH)
+        table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        table.verticalHeader().setVisible(False)
 
     def setup_review_shortcuts(self):
         """Keyboard shortcuts for the Review screen so a reviewer can work without the mouse.
@@ -5740,6 +5843,7 @@ class MainWindow(QMainWindow):
 
         other_list.hide()
         current_list.show()
+        QTimer.singleShot(0, self._initial_review_split)
 
         if current_list.rowCount() > 0:
             current_list.setCurrentCell(0, 0)
@@ -6126,12 +6230,7 @@ class MainWindow(QMainWindow):
 
             # configure headers and resizing once
             self.historical_items.setHorizontalHeaderLabels(labels)
-            self.historical_items.resizeColumnsToContents()
-            self.historical_items.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-            self.historical_items.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-            self.historical_items.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+            self._size_review_columns(self.historical_items)
 
             self.switch_detection_list(show_historical=True)
             # self.reviewing_history = True
@@ -6386,11 +6485,15 @@ class MainWindow(QMainWindow):
         if q_image is None or q_image.isNull():
             return
         pixmap = QPixmap.fromImage(q_image)
+        # Scale to the label's size in device pixels so the preview is sharp on
+        # Retina/HiDPI screens (was logical pixels, i.e. half resolution at 2x; audit A4).
+        dpr = self.frame_display.devicePixelRatioF()
         scaled_pixmap = pixmap.scaled(
-            self.frame_display.size(),
+            self.frame_display.size() * dpr,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        scaled_pixmap.setDevicePixelRatio(dpr)
         self.frame_display.setPixmap(scaled_pixmap)
         self.frame_display.show()
 
@@ -6431,6 +6534,7 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     logger.error(f"Error cleaning up output directory: {str(e)}")
             
+        self._save_window_state()
         # Ensure threads are properly closed
         if self.processing_thread:
             self.processing_thread.quit()
@@ -6715,6 +6819,69 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
+
+    # --- Window size/position (audit A1) and HiDPI logo (A4) ------------------
+    WINDOW_GEOMETRY_KEY = "window/geometry"
+    REVIEW_SPLITTER_KEY = "window/review_splitter"
+
+    def _restore_window_geometry(self):
+        """Reopen where the user left the window; on first launch size it from the
+        screen it opens on (was a fixed 1000x800 at 100,100, taller than a 768 px
+        laptop's usable height)."""
+        saved = self.settings_obj.value(self.WINDOW_GEOMETRY_KEY)
+        if isinstance(saved, QByteArray) and not saved.isEmpty() and self.restoreGeometry(saved):
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1000, 800)
+            return
+        avail = screen.availableGeometry()
+        width = min(max(int(avail.width() * 0.8), self.minimumWidth()), 1400, avail.width())
+        height = min(int(avail.height() * 0.85), 1000)
+        self.resize(width, height)
+        self.move(avail.center() - self.rect().center())
+
+    def _save_window_state(self):
+        try:
+            self.settings_obj.setValue(self.WINDOW_GEOMETRY_KEY, self.saveGeometry())
+            if getattr(self, "_review_split_ready", False):
+                self.settings_obj.setValue(self.REVIEW_SPLITTER_KEY, self.review_splitter.saveState())
+        except Exception as e:  # never block quitting over a preference
+            logger.warning(f"Could not save window state: {e}")
+
+    def _initial_review_split(self):
+        """First time Review is shown without a saved split: give the table 40 % of the
+        height. QSplitter scales the parts it has, and the table starts hidden (tiny),
+        so without this it would stay ~3 rows however tall the window is."""
+        if getattr(self, "_review_split_ready", False) or not self.review_widget.isVisible():
+            return
+        total = sum(self.review_splitter.sizes())
+        if total <= 0:
+            return
+        self.review_splitter.setSizes([int(total * 0.6), total - int(total * 0.6)])
+        self._review_split_ready = True
+
+    def _refresh_logo(self):
+        """Render the banner logo at the window's device pixel ratio; re-run when the
+        window moves to a screen with another ratio."""
+        label = getattr(self, "_logo_label", None)
+        if label is None or self._logo_source.isNull():
+            return
+        dpr = label.devicePixelRatioF()
+        if dpr == self._logo_dpr:
+            return
+        self._logo_dpr = dpr
+        pixmap = self._logo_source.scaledToHeight(int(40 * dpr), Qt.TransformationMode.SmoothTransformation)
+        pixmap.setDevicePixelRatio(dpr)
+        label.setPixmap(pixmap)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and not getattr(self, "_screen_hooked", False):
+            self._screen_hooked = True
+            handle.screenChanged.connect(lambda _screen: self._refresh_logo())
+        self._refresh_logo()
 
 # Experiment uploads go to a Cloud Function whose HTTP request is size-limited, so every
 # image is downscaled to <=1080p before zipping. 1080p JPGs are ~150-300 KB each. The
