@@ -42,7 +42,7 @@ The CI builds depend on things outside this repo that change on their own schedu
 - **The Silicon app's minimum macOS is set by the bundled wheels, not by `runs-on:` or `MACOSX_DEPLOYMENT_TARGET`.** As of Dec 2026 it is **macOS 14**: torch (≥ 2.12), numpy, scipy and PyAV all resolve to `macosx_14_0_arm64` wheels, and OpenCV to `macosx_13_0`. pip picks the newest wheel tag the *runner's* OS allows, so a newer runner image can silently raise the floor — prefer the oldest hosted image. To check a built app: `otool -l <lib> | grep -A3 LC_BUILD_VERSION` (look at `minos`) across `Contents/Frameworks`. Lowering the floor means pinning older versions of all of those packages, not just torch.
 - **CI does not launch the built app.** A green build only means PyInstaller finished; packaging mistakes like the one above surface only when someone opens the `.app`/`.exe`. Always launch a new build once (from a terminal, to see the traceback) before distributing it.
 
-There is **no test suite** — the `*_test.yml` workflows are build/upload smoke checks, not unit tests.
+The only unit tests are `tests/` (`python -m unittest discover -s tests`; needs pandas + numpy, no Qt/torch). The `*_test.yml` workflows are build/upload smoke checks, not unit tests.
 
 ## Architecture
 
@@ -74,6 +74,8 @@ When editing the processing flow, respect the signal boundaries — never touch 
   - `bounding_boxes/<video>.mp4_<trackID>.jpg` — same frame with a baked-in box + ID/conf/length label.
   - `masks/<video>.mp4_<trackID>.jpg` — SAM mask overlay, written **only for significant tracks** (sub-threshold tracks get a frame + box but no mask).
   - `detection_results/<video>.mp4.csv` — one CSV per video, one row per track (the file the Review screen edits).
+    Schema 2 (`src/review_status.py`) appends `review_status` (unreviewed / confirmed / relabelled / deleted), `reviewed_at`, `model_label`, `model_version` (weights name + sha256 prefix), `app_version` and `schema_version`. Sub-threshold tracks are labelled `Low confidence`, not `Shark`. Legacy CSVs without these columns read as `unreviewed`. Only `confirmed`/`relabelled` rows are human-checked; training should use only those.
+  - `deleted_tracks/<video>.mp4.csv` — rows of tracks a reviewer deleted, kept with `review_status=deleted` and uploaded, so training knows they were rejected.
   - `tracking_gifs/<video>_<trackID>.mp4` — the per-track clip. Despite the folder name these are **`.mp4` (mp4v)** files, not GIFs; GIFs only survive as a legacy *read* fallback in the Review player.
   - `shark_frames/<video>_<trackID>/` — every sampled frame at full res + a YOLO `.txt` label per frame (empty = negative) + `meta.json` + a top-level `classes.txt`. This is the **largest** output and feeds retraining/upload; it is written asynchronously by `PostProcessJob`.
   - `experiment_note.txt` — seeded with the video names, editable in Review.

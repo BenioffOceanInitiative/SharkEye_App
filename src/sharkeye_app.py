@@ -113,6 +113,9 @@ from tracking import (
 # Use a constant for the model path
 MODEL_PATH = resource_path('model_weights/runs-detect-train-weights-best.pt')
 
+# Per-track review status + model/app provenance (detection_results CSV schema 2).
+import review_status as rs
+
 
 # Frame sampling / detection parsing (shared with the headless processors).
 from frame_sampling import (iter_sampled_frames, parse_detections, downscale_for_preview,
@@ -2381,8 +2384,11 @@ class VideoProcessingWorker(QObject):
                         'Longest Length Timestamp', 'Highest Confidence', 'Average Confidence',
                         'Lowest Confidence', 'Longest Length', 'Highest Confidence Length',
                         'Number of Detections', 'Meets Thresholds', 'Confidence of Longest Length', 'Label',
-                        'manual_length_px', 'manual_length_ft']
+                        'manual_length_px', 'manual_length_ft'] + rs.REVIEW_COLUMNS
             csv_writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            # Provenance: which detector weights and which app build produced these rows.
+            model_version = rs.model_version_string(MODEL_PATH)
+            app_version = rs.app_version_string(get_build_info())
             csv_writer.writeheader()
 
             for track_id, track in tracks.items():
@@ -2405,9 +2411,11 @@ class VideoProcessingWorker(QObject):
                     'Number of Detections': len(track['confidences']),
                     'Meets Thresholds': meets_thresholds,
                     'Confidence of Longest Length': track['longest_conf'],
-                    'Label': 'Shark',
                     'manual_length_px': '',
                     'manual_length_ft': '',
+                    # 'Label' + review columns: sub-threshold tracks are kept but labelled
+                    # rs.LOW_CONFIDENCE_LABEL (not 'Shark'); every row starts 'unreviewed'.
+                    **rs.new_track_fields(meets_thresholds, model_version, app_version),
                 })
             logger.info(f"[csv] wrote {len(tracks)} track(s) -> {csv_path}")
 
@@ -4129,6 +4137,7 @@ class MainWindow(QMainWindow):
             # Remove the row from the QTableWidget
             self.historical_items.removeRow(row)
             self.historical_items.selectRow(max(0, row - 1))
+            self._update_unreviewed_count()
             self.show_historical_gif()
 
     def delete_track(self, experiment, csv_name, track_id):
@@ -4192,6 +4201,12 @@ class MainWindow(QMainWindow):
         # Remove row from CSV in detection_results
         csv_path = det_dir / csv_name
         if csv_path.exists():
+            # Keep the deleted row (review_status 'deleted') so the upload still tells
+            # training this track was rejected by a reviewer. Its shark_frames stay too.
+            try:
+                rs.archive_deleted_track(exp_dir, csv_name, track_id)
+            except Exception as e:
+                logger.error(f"Could not record deleted track {track_id} from {csv_name}: {e}")
             try:
                 df = pd.read_csv(csv_path)
                 if len(df) == 1:
@@ -4272,6 +4287,7 @@ class MainWindow(QMainWindow):
             pass
         if self.historical_label_changes[key] == combo.previous_text:
             del self.historical_label_changes[key]
+        self._update_unreviewed_count()
 
         
         # if not self.sorted_tracks:
@@ -4567,6 +4583,31 @@ class MainWindow(QMainWindow):
         self.detection_list.hide()
         self.detection_list.itemSelectionChanged.connect(self.show_selected_detection)
         layout.addWidget(self.detection_list)
+
+        # Review queue controls: order + how many tracks are still unreviewed.
+        review_queue_row = QHBoxLayout()
+        review_queue_row.setContentsMargins(0, 0, 0, 0)
+        review_queue_row.addWidget(QLabel("Order:"))
+        self.review_order_combo = QComboBox()
+        self.review_order_combo.addItem("Lowest confidence first", rs.ORDER_LOW_CONFIDENCE_FIRST)
+        self.review_order_combo.addItem("Original order", rs.ORDER_ORIGINAL)
+        self.review_order_combo.setToolTip(
+            "Lowest confidence first puts the tracks the model is least sure about at the top.\n"
+            "Original order lists tracks by video, as they were saved."
+        )
+        saved_order = self.settings_obj.value("review_order", rs.DEFAULT_REVIEW_ORDER)
+        order_index = self.review_order_combo.findData(saved_order)
+        self.review_order_combo.setCurrentIndex(order_index if order_index >= 0 else 0)
+        self.review_order_combo.currentIndexChanged.connect(self._on_review_order_changed)
+        review_queue_row.addWidget(self.review_order_combo)
+        review_queue_row.addStretch(1)
+        self.unreviewed_count_label = QLabel("")
+        self.unreviewed_count_label.setToolTip(
+            "Tracks nobody has checked yet. Confirm Detections, or saving a label change, "
+            "marks a track reviewed; only reviewed tracks are used for model training."
+        )
+        review_queue_row.addWidget(self.unreviewed_count_label)
+        layout.addLayout(review_queue_row)
 
         # Historical items list (initially hidden)
         self.historical_items = QTableWidget()
@@ -5382,6 +5423,112 @@ class MainWindow(QMainWindow):
         if hasattr(self, "overlay_settings_button") and getattr(self, "_guided_tour", None) is None:
             self.overlay_settings_button.setEnabled(True)
 
+    # Role on a row's column-0 item holding the track's saved review_status.
+    REVIEW_STATUS_ROLE = Qt.ItemDataRole.UserRole + 1
+
+    def _review_order(self):
+        order = getattr(self, "review_order_combo", None)
+        value = order.currentData() if order is not None else None
+        return value if value in rs.REVIEW_ORDERS else rs.DEFAULT_REVIEW_ORDER
+
+    def _on_review_order_changed(self, _index=None):
+        self.settings_obj.setValue("review_order", self._review_order())
+        # Pending (unsaved) label edits live in historical_label_changes, keyed by track,
+        # so re-rendering in the new order keeps them.
+        self.render_historical_experiments()
+
+    def _update_unreviewed_count(self):
+        """Show how many tracks in the open experiment no reviewer has checked yet.
+
+        A track counts as unreviewed when its saved review_status is 'unreviewed' and it
+        has no pending label edit; 'Confirm Detections' or a saved edit clears it."""
+        label = getattr(self, "unreviewed_count_label", None)
+        if label is None:
+            return
+        total = self.historical_items.rowCount()
+        unreviewed = 0
+        for r in range(total):
+            item = self.historical_items.item(r, 0)
+            if item is None:
+                continue
+            status = rs.normalize_review_status(item.data(self.REVIEW_STATUS_ROLE))
+            key_data = item.data(Qt.ItemDataRole.UserRole)
+            pending = False
+            if key_data:
+                experiment, video_name, csv_name, track_id = key_data
+                pending = (experiment, video_name, csv_name, int(track_id)) in self.historical_label_changes
+            if status == rs.STATUS_UNREVIEWED and not pending:
+                unreviewed += 1
+        if total == 0:
+            label.setText("")
+        elif unreviewed == 0:
+            label.setText(f"All {total} tracks reviewed")
+        else:
+            label.setText(f"{unreviewed} of {total} tracks unreviewed")
+
+    def _insert_historical_row(self, exp_date, item):
+        """Append one track row (built by render_historical_experiments) to the table."""
+        label = item['label']
+        conf_longest = item['confidence']
+        status = item['review_status']
+        row_position = self.historical_items.rowCount()
+        self.historical_items.insertRow(row_position)
+        values = [
+            exp_date,
+            item['video_basename'],
+            str(item['track_id']),
+            item['time_str'],
+            f"{conf_longest:.2f}",
+            f"{item['display_length']:.1f}ft",
+            label
+        ]
+        status_tip = f"Review status: {status}"
+        if rs.is_low_confidence_label(label):
+            status_tip += " (below the detection threshold: pick a label)"
+
+        for col, value in enumerate(values):
+            if col == 6:
+                # Creates dropdown for label
+                combo = QComboBox()
+                self.populate_label_combo(combo, label)
+                # The SAVED label: picking it again cancels a pending edit (update_label),
+                # even after a re-render that shows the pending label.
+                combo.previous_text = item.get('saved_label', label)
+                if combo.findText(combo.previous_text) < 0:
+                    combo.addItem(combo.previous_text)  # e.g. "Low confidence"
+                combo.setToolTip(status_tip)
+                combo.currentIndexChanged.connect(
+                    lambda _index, combo=combo, row=row_position: self.update_label(combo, row)
+                )
+                self.historical_items.setCellWidget(row_position, col, combo)
+            else:
+                cell = QTableWidgetItem(value)
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                # Make cell selectable but not editable (prevents editing on double-click)
+                cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                cell.setToolTip(status_tip)
+                if col == 4 and conf_longest < 0.65:
+                    cell.setForeground(QColor('red'))
+                self.historical_items.setItem(row_position, col, cell)
+
+        # Hide "Experiment" and "ID" Columns
+        self.historical_items.setColumnHidden(0, True)
+        self.historical_items.setColumnHidden(2, True)
+
+        first = self.historical_items.item(row_position, 0)
+        first.setData(
+            Qt.ItemDataRole.UserRole,
+            (self.current_experiment, item['video_path'], item['csv_name'], item['track_id'])
+        )
+        first.setData(self.REVIEW_STATUS_ROLE, status)
+
+        # Create delete button
+        del_button = QPushButton("")
+        del_button.setIcon(colored_svg_icon(resource_path("assets/images/trash-fill.svg"), theme_icon_color()))
+        del_button.setStyleSheet(FLAT_ICON_BUTTON)
+        del_button.clicked.connect(self.mark_for_deletion)
+        self.historical_items.setCellWidget(row_position, 7, del_button)
+
     def render_historical_experiments(self):
         # Render Historical Experiments and add to List
         self.historical_items.setRowCount(0)
@@ -5408,7 +5555,11 @@ class MainWindow(QMainWindow):
                 logger.error("Error")
 
             # each CSV can contain multiple tracks (rows) → iterate rows!
-            for csv_name in os.listdir(det_dir):
+            # Rows are collected first, then ordered and inserted (see _review_order).
+            review_rows = []
+            for csv_name in sorted(os.listdir(det_dir)):
+                if not csv_name.lower().endswith(".csv"):
+                    continue
                 csv_path = det_dir / csv_name
                 try:
                     df = pd.read_csv(csv_path)
@@ -5443,61 +5594,37 @@ class MainWindow(QMainWindow):
                             display_length = float(manual_ft)
                         else:
                             display_length = len_high_conf
+                        saved_label = row.get('Label', 'Shark')
+                        if _csv_value_is_empty(saved_label):
+                            saved_label = 'Shark'
                         label = self.historical_label_changes.get(
                             (self.current_experiment, video_path_str, csv_name, track_id),
-                            row.get('Label', 'Shark'),
+                            saved_label,
                         )
-
-                        row_position = self.historical_items.rowCount()
-                        self.historical_items.insertRow(row_position)
-                        values = [
-                            exp_date,
-                            video_basename,
-                            str(track_id),
-                            time_str,
-                            f"{conf_longest:.2f}",
-                            f"{display_length:.1f}ft",
-                            label
-                        ]
-
-                        for col, value in enumerate(values):
-                            if col == 6:
-                                # Creates dropdown for label
-                                combo = QComboBox()
-                                self.populate_label_combo(combo, label)
-                                combo.previous_text = label
-                                # combo.currentIndexChanged.connect(lambda: setattr(self, "label_combo", combo))
-                                combo.currentIndexChanged.connect(
-                                    lambda _index, combo=combo, row=row_position: self.update_label(combo, row)
-                                )
-                                self.historical_items.setCellWidget(row_position, col, combo)
-                            else:
-                                cell = QTableWidgetItem(value)
-                                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                                # Make cell selectable but not editable (prevents editing on double-click)
-                                cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
-                                if col == 4 and conf_longest < 0.65:
-                                    cell.setForeground(QColor('red'))
-                                self.historical_items.setItem(row_position, col, cell)
-                        
-                        # Hide "Experiment" and "ID" Columns
-                        self.historical_items.setColumnHidden(0, True)
-                        self.historical_items.setColumnHidden(2, True)
-
-                        # Create delete button
-                        del_button = QPushButton("")
-                        del_button.setIcon(colored_svg_icon(resource_path("assets/images/trash-fill.svg"), theme_icon_color()))
-                        del_button.setStyleSheet(FLAT_ICON_BUTTON)
-                        del_button.clicked.connect(self.mark_for_deletion)
-                        self.historical_items.setCellWidget(row_position, 7, del_button)
-
-                        self.historical_items.item(row_position, 0).setData(
-                            Qt.ItemDataRole.UserRole, (self.current_experiment, video_path_str, csv_name, track_id)
-                        )
-
+                        review_rows.append({
+                            'confidence': conf_longest,
+                            'video_path': video_path_str,
+                            'video_basename': video_basename,
+                            'csv_name': csv_name,
+                            'track_id': track_id,
+                            'time_str': time_str,
+                            'display_length': display_length,
+                            'label': label,
+                            'saved_label': saved_label,
+                            # Legacy CSVs have no review_status: they read as unreviewed.
+                            'review_status': rs.normalize_review_status(row.get('review_status')),
+                        })
                     except Exception as e:
                         logger.error(f"Error creating historical row item from {csv_path}: {e}")
-                
+
+            # Review order: lowest confidence first by default (where the model is least
+            # sure), or the original per-video CSV order.
+            for item in rs.order_review_rows(review_rows, self._review_order()):
+                try:
+                    self._insert_historical_row(exp_date, item)
+                except Exception as e:
+                    logger.error(f"Error creating historical row for track {item.get('track_id')}: {e}")
+
 
             # configure headers and resizing once
             self.historical_items.setHorizontalHeaderLabels(labels)
@@ -5510,6 +5637,7 @@ class MainWindow(QMainWindow):
 
             self.switch_detection_list(show_historical=True)
             # self.reviewing_history = True
+            self._update_unreviewed_count()
 
             detections_present = self.historical_items.rowCount() > 0
             
@@ -5945,6 +6073,11 @@ class MainWindow(QMainWindow):
                 # Update all rows matching this track id (normally one)
                 mask = df['Track Id'].astype(int) == int(track_id)
                 if mask.any():
+                    # Record the human decision: a new label is 'relabelled'; choosing
+                    # the label already saved counts as a confirmation.
+                    old_label = df.loc[mask, 'Label'].iloc[0]
+                    df['Label'] = df['Label'].astype(object)
+                    rs.mark_rows(df, mask, rs.status_after_label_change(old_label, new_label))
                     df.loc[mask, 'Label'] = new_label
                     # Persist
                     df.to_csv(csv_path, index=False)
@@ -5957,6 +6090,18 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 failures.append(f"{csv_name} (Track {track_id}): {e}")
         
+        # "Confirm Detections" accepts every remaining track as shown: mark the open
+        # experiment's unreviewed tracks 'confirmed' (low-confidence ones stay unreviewed
+        # until a reviewer picks a label; see rs.status_on_confirm_all).
+        if confirm_always and getattr(self, "current_experiment", None):
+            exp_root = Path(get_results_dir()) / self.current_experiment
+            try:
+                confirmed = rs.confirm_unreviewed_tracks(exp_root)
+                if confirmed:
+                    experiments_with_changes.add(exp_root)
+            except Exception as e:
+                failures.append(f"Could not record confirmation for {self.current_experiment}: {e}")
+
         # Auto-upload after "Save Changes". After "Confirm Detections" the upload is
         # handled by the "Saved to …" step below, whether or not anything was edited.
         if not confirm_always and self._auto_upload_enabled():
@@ -6072,7 +6217,7 @@ class MainWindow(QMainWindow):
 # those. bounding_boxes/ is intentionally excluded: it was a burned-in duplicate of frames/
 # reconstructable from the YOLO label + CSV, and is no longer generated.
 UPLOAD_FOLDERS = ['detection_results', 'false_positives',
-                  'frames', 'masks', 'shark_frames']
+                  'frames', 'masks', 'shark_frames', rs.DELETED_TRACKS_DIR]
 UPLOAD_IMAGE_MAX_W = 1920
 UPLOAD_IMAGE_MAX_H = 1080
 
@@ -6105,44 +6250,52 @@ def refresh_yolo_labels_from_csv(experiment_dir):
     a track (Kelp, Boat, …); those corrections are persisted to detection_results/*.csv.
     Here we map each track's current label -> class id (label_to_yolo_class) and rewrite
     the class token of every frame_*.txt for that track, leaving the geometry untouched, so
-    the uploaded dataset trains on the corrected classes. Best-effort per track."""
-    det_dir = os.path.join(experiment_dir, "detection_results")
+    the uploaded dataset trains on the corrected classes. Best-effort per track.
+
+    Each track's meta.json also gets 'label', 'review_status' and 'human_checked', so the
+    training side can keep only human-checked tracks (confirmed / relabelled). Tracks a
+    reviewer deleted are read from deleted_tracks/ and marked 'deleted'; a track with no
+    CSV row at all (deleted before review status existed) is marked 'deleted' too."""
     frames_root = os.path.join(experiment_dir, "shark_frames")
-    if not (os.path.isdir(det_dir) and os.path.isdir(frames_root)):
+    if not os.path.isdir(frames_root):
         return
-    for csv_name in os.listdir(det_dir):
-        if not csv_name.lower().endswith(".csv"):
+    by_track = rs.review_rows_by_track(experiment_dir)
+    for dir_name in os.listdir(frames_root):
+        track_dir = os.path.join(frames_root, dir_name)
+        if not os.path.isdir(track_dir) or "_" not in dir_name:
             continue
-        video_base = csv_name[:-4]  # "DJI_0033.MP4.csv" -> "DJI_0033.MP4"
-        try:
-            with open(os.path.join(det_dir, csv_name), newline="") as f:
-                rows = list(csv.DictReader(f))
-        except Exception as e:
-            logger.warning(f"[upload] YOLO relabel skipped for {csv_name}: {e}")
-            continue
-        for row in rows:
-            track_id = (row.get("Track Id") or "").strip()
-            if not track_id:
+        video_base, track_id = dir_name.rsplit("_", 1)  # "DJI_0033.MP4_7"
+        label, status = by_track.get((video_base, track_id), (None, rs.STATUS_DELETED))
+        cls = label_to_yolo_class(label)
+        for fn in os.listdir(track_dir):
+            if not fn.endswith(".txt"):
                 continue
-            cls = label_to_yolo_class(row.get("Label"))
-            track_dir = os.path.join(frames_root, f"{video_base}_{track_id}")
-            if not os.path.isdir(track_dir):
-                continue
-            for fn in os.listdir(track_dir):
-                if not fn.endswith(".txt"):
-                    continue
-                p = os.path.join(track_dir, fn)
-                try:
-                    with open(p) as tf:
-                        line = tf.read().strip()
-                    if not line:
-                        continue  # negative frame — no box to reclass
-                    parts = line.split()
-                    parts[0] = str(cls)
-                    with open(p, "w") as tf:
-                        tf.write(" ".join(parts) + "\n")
-                except Exception as e:
-                    logger.warning(f"[upload] could not relabel {p}: {e}")
+            p = os.path.join(track_dir, fn)
+            try:
+                with open(p) as tf:
+                    line = tf.read().strip()
+                if not line:
+                    continue  # negative frame — no box to reclass
+                parts = line.split()
+                parts[0] = str(cls)
+                with open(p, "w") as tf:
+                    tf.write(" ".join(parts) + "\n")
+            except Exception as e:
+                logger.warning(f"[upload] could not relabel {p}: {e}")
+        meta_path = os.path.join(track_dir, "meta.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path) as f:
+                    meta = json.load(f)
+                meta.update({
+                    'label': None if _csv_value_is_empty(label) else str(label),
+                    'review_status': status,
+                    'human_checked': rs.is_human_checked(status),
+                })
+                with open(meta_path, "w") as f:
+                    json.dump(meta, f)
+            except Exception as e:
+                logger.warning(f"[upload] could not stamp review status into {meta_path}: {e}")
 
 
 def add_experiment_to_zip(zipf, experiment_dir, folders=UPLOAD_FOLDERS):
@@ -7113,10 +7266,11 @@ class HeadlessVideoProcessor(VideoProcessingWorker):
                 'Number of Detections': len(track['confidences']),
                 'Meets Thresholds': meets_thresholds,
                 'Confidence of Longest Length': track['longest_conf'],
-                'Label': 'Shark',
                 'manual_length_px': '',
                 'manual_length_ft': '',
                 'Segmentation Duration': track['segmentation_duration'],
+                **rs.new_track_fields(meets_thresholds, rs.model_version_string(MODEL_PATH),
+                                      rs.app_version_string(get_build_info())),
             }
 
             all_track_info.append(track_info)
