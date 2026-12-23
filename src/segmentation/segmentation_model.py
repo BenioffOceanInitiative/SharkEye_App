@@ -20,10 +20,12 @@ except Exception as e:
 from scipy.spatial.distance import euclidean
 from scipy.spatial import ConvexHull
 
-ORIGINAL_WIDTH, ORIGINAL_HEIGHT = 2688, 1512
-ASPECT_RATIO = ORIGINAL_WIDTH / ORIGINAL_HEIGHT
-DRONE_ALTITUDE_M = 40
-FOV_RADIANS = 1.274090354  # From estimate of 73 degrees
+# Length calibration lives in sharkeye.domain.measurement (one copy, shared with the
+# tracker); re-exported here for existing callers.
+from sharkeye.domain.measurement import (  # noqa: E402
+    ORIGINAL_WIDTH, ORIGINAL_HEIGHT, ASPECT_RATIO, DRONE_ALTITUDE_M,
+    DEFAULT_FOV_RADIANS as FOV_RADIANS, calculate_shark_length_from_pixel,
+)
 
 # The app ships an fp16 copy of the SAM weights (half the size; see
 # model_weights/make_fp16_sam.py). load_state_dict casts them back into the fp32
@@ -346,22 +348,6 @@ def find_pixel_length(mask, draw_line=False, viz_name=None):
         # plt.show()
 
     return max_length
-
-
-def calculate_shark_length_from_pixel(
-    shark_pixel_length,
-    original_width=ORIGINAL_WIDTH,
-    original_height=ORIGINAL_HEIGHT,
-    drone_altitude=DRONE_ALTITUDE_M,
-    fov_radians=FOV_RADIANS,
-):
-    """Calculate shark length in feet based on pixel_length"""
-    aspect_ratio = original_width / original_height
-    long_side = (2 * aspect_ratio * drone_altitude * math.tan(fov_radians / 2)) / np.sqrt(1 + aspect_ratio ** 2)
-    pixel_size_m = long_side / original_width
-
-    length_m = shark_pixel_length * pixel_size_m
-    return length_m * 3.28084  # Convert meters to feet
 
 
 if __name__ == "__main__":
