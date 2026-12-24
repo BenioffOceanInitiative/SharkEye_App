@@ -42,7 +42,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11.4"
 
@@ -152,14 +152,16 @@ jobs:
           $exeName = "SharkEye_Windows${variant}_Setup_$date.exe"
           Move-Item SharkEyeInstaller\SharkEye_Setup.exe $exeName
           Write-Host "Created $exeName"
+          # The step's own shell variables are gone in later steps: hand the name on.
           echo "ZIP_NAME=$exeName" >> $env:GITHUB_ENV
+          echo "BUILD_NAME=$([IO.Path]::GetFileNameWithoutExtension($exeName))" >> $env:GITHUB_ENV
 
       - name: Run build performance logging
         env:
           QT_QPA_PLATFORM: minimal
         run: >
           python src/build_logging.py
-          --build_name SharkEye_Windows$date
+          --build_name "${{ env.BUILD_NAME }}"
           --commit_hash ${{ github.sha }}
           --num_videos 6
           --save_results

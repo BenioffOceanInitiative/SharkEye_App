@@ -169,7 +169,9 @@ jobs:
             --format ULMO \
             "$dmgName" "dist/SharkEye.app" \
           || hdiutil create -volname "SharkEye" -srcfolder "dist/SharkEye.app" -ov -format ULMO "$dmgName"
+          # The step's own shell variables are gone in later steps: hand the name on.
           echo "ZIP_NAME_ARM64=$dmgName" >> "$GITHUB_ENV"
+          echo "BUILD_NAME=${dmgName%.dmg}" >> "$GITHUB_ENV"
           echo "Created $dmgName"
 
       - name: Run build performance logging
@@ -177,7 +179,7 @@ jobs:
           QT_QPA_PLATFORM: minimal
         run: >
           python src/build_logging.py
-          --build_name SharkEye_macOS_Silicon_$date
+          --build_name "${{ env.BUILD_NAME }}"
           --commit_hash ${{ github.sha }}
           --num_videos 6
           --save_results
