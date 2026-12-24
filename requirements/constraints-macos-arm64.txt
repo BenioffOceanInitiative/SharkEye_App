@@ -1,0 +1,9 @@
+# Apple Silicon. Each pin is a decision recorded in CLAUDE.md ("Build maintenance").
+torch==2.14.1             # MPS works on macOS 14 (torch >= 2.15 aborts there)
+torchvision==0.29.2       # the only arm64 torchvision that accepts torch 2.14.x
+opencv-python-headless>=5.0,<5.1  # one OpenCV on every platform (D1); 5.1 ships only macosx_15_0 wheels
+numpy>2
+PyQt6<6.8
+PyQt6-Qt6<6.8
+pyinstaller==6.21.0       # verified to boot with setuptools 83 (pkg_resources hook)
+setuptools==83.0.0

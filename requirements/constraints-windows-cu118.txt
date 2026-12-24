@@ -1,0 +1,6 @@
+# Windows NVIDIA build (torch_variant=cu118): torch / torchvision from the PyTorch cu118
+# index. Pinned deliberately (D6, 2026-12-24). 2.7.1 is the last torch PyTorch built for
+# CUDA 11.8, so this build cannot follow the CPU build's 2.16.0; a newer torch needs a
+# newer CUDA variant (index, lock name and the workflows' torch_variant choice).
+torch==2.7.1+cu118
+torchvision==0.22.1+cu118

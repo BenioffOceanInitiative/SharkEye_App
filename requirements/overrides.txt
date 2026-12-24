@@ -1,0 +1,5 @@
+# ultralytics requires the desktop opencv-python (HighGUI, and Qt libraries on macOS).
+# The app never opens a cv2 window and ships opencv-python-headless instead, so drop
+# ultralytics' requirement (a marker that never matches removes it). Installing both
+# leaves two cv2 packages writing the same files.
+opencv-python ; sys_platform == "never"

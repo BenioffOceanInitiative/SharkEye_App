@@ -1,0 +1,11 @@
+# Intel Mac. PyTorch stopped publishing Intel macOS wheels after torch 2.2.2, which is
+# built against NumPy 1.x, hence numpy 1.26.4. OpenCV is held below 4.12: it cannot join
+# the 5.0.x the other platforms ship (D1, 2026-12-24), because opencv-python-headless
+# 5.0.0.93 requires numpy >= 2. Intel's shark_frames/ JPEGs therefore differ slightly
+# (up to 11 grey levels) from the other builds until Intel moves off torch 2.2.2.
+numpy==1.26.4
+opencv-python-headless>=4.8,<4.12
+PyQt6<6.8
+PyQt6-Qt6<6.8
+pyinstaller==6.21.0
+setuptools==83.0.0

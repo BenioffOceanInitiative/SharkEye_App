@@ -1,0 +1,6 @@
+# Windows CPU build (the default download): torch / torchvision from the PyTorch CPU index.
+# Pinned deliberately (D6, 2026-12-24) instead of "newest when lock.sh ran". To move: pick a
+# matched pair (https://github.com/pytorch/vision#installation), change both lines and the
+# assert in the two Windows workflows, rerun lock.sh, rebuild and launch on Windows.
+torch==2.16.0+cpu
+torchvision==0.29.2+cpu

@@ -178,6 +178,10 @@ a = Analysis(
         # matplotlib is only imported for debug plots (draw_mask/draw_line, never enabled
         # in the app); ultralytics 8.4 no longer imports it.
         'google.cloud', 'matplotlib',
+        # cryptography (~10 MB) is installed for google-auth (CI scripts) and is bundled only
+        # because requests/urllib3 can optionally use pyOpenSSL; both fall back to the
+        # standard ssl module, which the app uses.
+        'cryptography', 'OpenSSL', 'urllib3.contrib.pyopenssl',
         # Qt modules the app never touches (it only uses QtCore/QtGui/QtWidgets/QtSvg/QtSvgWidgets)
         'PyQt6.QtBluetooth', 'PyQt6.QtNfc',
         'PyQt6.QtQml', 'PyQt6.QtQuick', 'PyQt6.QtQuick3D',
@@ -191,6 +195,15 @@ a = Analysis(
     ],
     noarchive=False,
 )
+
+# Files no code path loads (~17 MB on macOS):
+# - Qt's PDF image-format plugin and the QtPdf library it links; the app never reads a
+#   PDF (its images are JPEG/PNG/SVG/GIF).
+# - torch/bin/protoc (the protobuf compiler, two copies); bin/torch_shm_manager stays.
+import re as _re
+_unused = _re.compile(r"(^|[/\\])(lib)?qpdf\.|qtpdf|qt6pdf|torch[/\\]bin[/\\]protoc", _re.IGNORECASE)
+a.binaries = [b for b in a.binaries if not _unused.search(b[0])]
+a.datas = [d for d in a.datas if not _unused.search(d[0])]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

@@ -1,12 +1,17 @@
-ultralytics
-av
-lapx
-PyQt6
-pyinstaller
-appdirs
-segment_anything
-scipy
-dask
-tqdm
+# SharkEye runtime dependencies: what the app imports (src/, not src/archive/).
+# Loose on purpose. The exact versions each platform installs are in
+# requirements/lock-<platform>.txt, generated from this file by requirements/lock.sh;
+# install from those (see "Setup" in README.md). Install this file directly only to
+# try newer versions.
+ultralytics            # YOLO detector
+torch                  # pinned per platform in requirements/constraints-*.txt
+torchvision            # must match torch; ultralytics uses torchvision NMS
+segment-anything       # SAM, length measurement
+opencv-python-headless # cv2; ultralytics asks for opencv-python, replaced in requirements/overrides.txt
+av                     # PyAV, keyframe-only decoding (keyframe_sampling.py)
+numpy
+scipy                  # linear_sum_assignment, spatial.distance
 pandas
-google-cloud-storage
+PyQt6
+requests               # uploads, update check, weight download
+tqdm                   # headless batch progress

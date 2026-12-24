@@ -42,33 +42,38 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11.4"
+          python-version: "3.12.10"
 
-      - name: Install dependencies
+      - name: Install uv
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          if ($env:TORCH_VARIANT -eq "cu118") { $torchIndex = "https://download.pytorch.org/whl/cu118" }
-          else { $torchIndex = "https://download.pytorch.org/whl/cpu" }
-          pip install torch torchvision --index-url $torchIndex
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python -m pip install "uv==0.14.0"
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
 
-      - name: Verify PyTorch wheel matches the variant
-        run: |
-          python -c "import os, torch; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'"
+      - name: Cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements/lock-windows-*.txt') }}
 
-      - name: Swap OpenCV for the headless build
+      - name: Install dependencies
         shell: bash
         run: |
           set -euxo pipefail
-          # ultralytics pulls the desktop opencv-python; the app never opens a cv2
-          # window, so ship the same version, headless.
-          cv_ver=$(python -c "from importlib.metadata import version; print(version('opencv-python'))")
-          python -m pip uninstall -y opencv-python
-          python -m pip install "opencv-python-headless==$cv_ver"
-          python -c "import cv2; print('cv2', cv2.__version__)"
+          # Every package at the version in the lock (requirements/lock.sh): the same set
+          # for both variants except torch/torchvision, which come from the PyTorch index
+          # (+cpu, or +cu118 for the NVIDIA build). As on macOS: opencv-python-headless 5.0.x
+          # (replaces ultralytics' opencv-python), PyQt6 < 6.8, PyInstaller 6.21 and
+          # setuptools 83. unsafe-best-match: the lock names both PyPI and the PyTorch
+          # index, and the PyTorch index mirrors some PyPI packages.
+          uv pip sync --system --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
+
+      - name: Verify PyTorch wheel matches the variant
+        run: |
+          python -c "import os, torch, cv2; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c, 'cv2', cv2.__version__); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'; want={'cpu': '2.16.0+cpu', 'cu118': '2.7.1+cu118'}[v]; assert torch.__version__ == want, f'torch pin (requirements/constraints-windows-{v}.txt) was overridden: {torch.__version__} != {want}'; assert cv2.__version__.startswith('5.0.'), f'Expected OpenCV 5.0.x (same as macOS Silicon), got {cv2.__version__}'"
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
@@ -147,14 +152,16 @@ jobs:
           $exeName = "SharkEye_Windows${variant}_Setup_$date.exe"
           Move-Item SharkEyeInstaller\SharkEye_Setup.exe $exeName
           Write-Host "Created $exeName"
+          # The step's own shell variables are gone in later steps: hand the name on.
           echo "ZIP_NAME=$exeName" >> $env:GITHUB_ENV
+          echo "BUILD_NAME=$([IO.Path]::GetFileNameWithoutExtension($exeName))" >> $env:GITHUB_ENV
 
       - name: Run build performance logging
         env:
           QT_QPA_PLATFORM: minimal
         run: >
           python src/build_logging.py
-          --build_name SharkEye_Windows$date
+          --build_name "${{ env.BUILD_NAME }}"
           --commit_hash ${{ github.sha }}
           --num_videos 6
           --save_results
