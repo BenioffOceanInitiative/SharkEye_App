@@ -979,10 +979,16 @@ class ModelLoader(QObject):
 class MainWindow(QMainWindow):
     resized = pyqtSignal()
 
-    # The screens' widgets and state used to be MainWindow attributes. Code outside the
-    # app that drives the window (headless_review_harness.py, the screenshot driver,
-    # tests) still reads them there: an attribute the window does not have is looked up
-    # on its pages. App code itself names the page (self.home_page.video_list).
+    # The shell: banner, stack of pages, status bar, model loading, update/help/tutorial,
+    # window geometry. The screens are home_page (HomePage), processing
+    # (ProcessingController + ProgressDialog) and review_page (ReviewPage), all in
+    # sharkeye.ui.pages; navigation is show_page / is_showing / go_to_home /
+    # go_to_review_history / open_run_review.
+    #
+    # The screens' widgets and state used to be MainWindow attributes. Scripts and
+    # tests that drive the window still READ them there (window.drone_select): an
+    # attribute the window does not have is looked up on its pages. Writes are not
+    # forwarded, so set page state on the page. App code always names the page.
     _PAGES = ("home_page", "processing", "review_page")
 
     def __getattr__(self, name):
@@ -1182,10 +1188,8 @@ class MainWindow(QMainWindow):
         help_window = getattr(self, "_help_docs_window", None)
         if help_window is not None:
             help_window.close()
-        if hasattr(self, "stack_widget") and hasattr(self, "home_widget"):
-            self.stack_widget.setCurrentWidget(self.home_widget)
-            if hasattr(self, "toggle_banner_buttons"):
-                self.toggle_banner_buttons(review=False)
+        self.show_page(self.home_page)
+        self.toggle_banner_buttons(review=False)
         start_guided_tour(self)
 
     def show_report_problem(self):
@@ -1447,72 +1451,65 @@ class MainWindow(QMainWindow):
         self.layout.addWidget(self.content_widget, 1)
 
         self.home_page = HomePage(self)
-        self.home_widget = self.home_page
         self.review_page = ReviewPage(self)
+        # Older names of the two pages (scripts and tests use them).
+        self.home_widget = self.home_page
         self.review_widget = self.review_page
 
-        self.stack_widget.addWidget(self.home_widget)
-        self.stack_widget.addWidget(self.review_widget)
+        self.stack_widget.addWidget(self.home_page)
+        self.stack_widget.addWidget(self.review_page)
+
+    # --- Navigation: the stack of pages ------------------------------------------------
+
+    def show_page(self, page):
+        """Bring a page (home_page / review_page) to the front of the stack."""
+        self.stack_widget.setCurrentWidget(page)
+
+    def is_showing(self, page):
+        """True when this page is the one in front."""
+        stack = getattr(self, "stack_widget", None)
+        return stack is not None and stack.currentWidget() is page
+
+    @property
+    def page_changed(self):
+        """Signal(int) emitted when another page comes to the front."""
+        return self.stack_widget.currentChanged
 
     def go_to_review_history(self):
         self.review_page.confirming_detections = False
         self.review_page.reviewing_history = True
-        self.stack_widget.setCurrentWidget(self.review_widget)
+        self.show_page(self.review_page)
         self.review_page.setup_review_dropdown(select_newest=True)
         self.review_page.edit_mode = False
         self.review_page.render_historical_experiments()
         self.toggle_banner_buttons(review=True)
         self.review_page._enable_review_frame_controls()
 
+    def open_run_review(self, experiment):
+        """A run finished: show its tracks for confirmation (called by the controller)."""
+        self.show_page(self.review_page)
+        self.review_page.confirming_detections = True
+        self.review_page.reviewing_history = False
+        self.toggle_banner_buttons()
+        self.review_page.show_run(experiment)
+
     def go_to_home(self):
-        if len(self.review_page.historical_label_changes) > 0:
-            msg_box = QMessageBox(self)
-            msg_box.setWindowTitle("Unsaved Label Changes")
-            msg_box.setText("You have unsaved label changes. Save changes before returning home?")
-            
-            save_button = msg_box.addButton("Save and Return", QMessageBox.ButtonRole.YesRole)
-            discard_button = msg_box.addButton("Return Without Saving", QMessageBox.ButtonRole.NoRole)
-            cancel_button = msg_box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            msg_box.layout().setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
-
-            msg_box.exec()
-            clicked_button = msg_box.clickedButton()
-
-            if clicked_button == save_button:
-                self.review_page._save_historical_label_changes()
-            elif clicked_button == discard_button:
-                self.review_page.historical_label_changes = {}
-            else:
-                return  # cancel pressed            
+        if not self.review_page.resolve_unsaved_changes():
+            return  # cancel pressed
 
         # Clean up generated files and folders
         if self.cleanup_trees:
             self.processing.remove_output_dir()
-        
+
         # Reset processing state: timer, queue, the finished run's tracks
         self.processing.reset_run()
-        self.home_page.process_button.setText("Process Videos")
+        # Clear the player, the tracks and the review flags
+        self.review_page.reset()
+        # Empty the queue and unlock the inputs
+        self.home_page.reset()
 
-        # Clear frame player
-        self.review_page.frame_player.clear_frame()
-
-        # Clear video list and reset buttons
-        self.home_page.clear_queue()
-
-        # Reset tracking data
-        self.review_page.sorted_tracks = []
-        self.review_page.current_detection_index = 0
-        
-        # Reset button states
-        self.home_page.set_inputs_enabled(True)
-        self.home_page.update_remove_buttons()  # list is now empty: hides Remove All, disables Process
-
-        self.review_page.confirming_detections = False
-        self.review_page.reviewing_history = False
-        self.review_page.edit_mode = False
-        
         # Switch to home widget
-        self.stack_widget.setCurrentWidget(self.home_widget)
+        self.show_page(self.home_page)
         self.toggle_banner_buttons(review=False)
 
     def closeEvent(self, event):
@@ -1597,8 +1594,9 @@ class MainWindow(QMainWindow):
     def _save_window_state(self):
         try:
             self.settings_obj.window_geometry = self.saveGeometry()
-            if getattr(self.review_page, "_review_split_ready", False):
-                self.settings_obj.review_splitter_state = self.review_page.review_splitter.saveState()
+            splitter_state = self.review_page.splitter_state()
+            if splitter_state is not None:
+                self.settings_obj.review_splitter_state = splitter_state
         except Exception as e:  # never block quitting over a preference
             logger.warning(f"Could not save window state: {e}")
 

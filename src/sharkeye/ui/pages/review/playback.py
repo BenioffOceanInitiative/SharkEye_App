@@ -331,9 +331,7 @@ class PlaybackMixin:
         """
         self._playback_mode = mode
         on_review = (
-            hasattr(self.win, "stack_widget")
-            and hasattr(self.win, "review_widget")
-            and self.win.stack_widget.currentWidget() is self.win.review_widget
+            self.win.is_showing(self)
         )
         playable = mode in ("frames", "movie")
         scrubbable = mode == "frames"
@@ -419,9 +417,7 @@ class PlaybackMixin:
         mask_showing = bool(getattr(self, "mask_active", False))
         playback_frames = getattr(self, "_playback_mode", None) == "frames"
         on_review = (
-            hasattr(self.win, "stack_widget")
-            and hasattr(self.win, "review_widget")
-            and self.win.stack_widget.currentWidget() is self.win.review_widget
+            self.win.is_showing(self)
         )
         visible = (mask_showing or playback_frames or on_review) and not editing
         self.edit_frame_button.setVisible(visible)

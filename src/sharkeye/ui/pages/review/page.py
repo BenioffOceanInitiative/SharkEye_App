@@ -8,8 +8,9 @@
 from PyQt6.QtCore import QByteArray, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtSvgWidgets import QSvgWidget
-from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSplitter,
-                             QStackedWidget, QTableWidget, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLayout, QMessageBox, QPushButton,
+                             QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QVBoxLayout,
+                             QWidget)
 
 import review_status as rs
 from frame_line_editor import FrameLineEditorWidget
@@ -239,10 +240,58 @@ class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
         """First time Review is shown without a saved split: give the table 40 % of the
         height. QSplitter scales the parts it has, and the table starts hidden (tiny),
         so without this it would stay ~3 rows however tall the window is."""
-        if getattr(self, "_review_split_ready", False) or not self.win.review_widget.isVisible():
+        if getattr(self, "_review_split_ready", False) or not self.isVisible():
             return
         total = sum(self.review_splitter.sizes())
         if total <= 0:
             return
         self.review_splitter.setSizes([int(total * 0.6), total - int(total * 0.6)])
         self._review_split_ready = True
+
+    # --- API for the shell and the processing controller ---------------------------
+
+    def show_run(self, experiment):
+        """Show a finished run's experiment (after the shell set the confirm flags)."""
+        self.switch_detection_list(show_historical=True)
+        self.setup_review_dropdown(select_experiment=experiment)
+        self.edit_mode = False
+        self.render_historical_experiments()
+        self._enable_review_frame_controls()
+
+    def resolve_unsaved_changes(self):
+        """Before leaving Review: offer to save pending label changes. False = stay."""
+        if len(self.historical_label_changes) > 0:
+            msg_box = QMessageBox(self.win)
+            msg_box.setWindowTitle("Unsaved Label Changes")
+            msg_box.setText("You have unsaved label changes. Save changes before returning home?")
+
+            save_button = msg_box.addButton("Save and Return", QMessageBox.ButtonRole.YesRole)
+            discard_button = msg_box.addButton("Return Without Saving", QMessageBox.ButtonRole.NoRole)
+            cancel_button = msg_box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            msg_box.layout().setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+
+            msg_box.exec()
+            clicked_button = msg_box.clickedButton()
+
+            if clicked_button == save_button:
+                self._save_historical_label_changes()
+            elif clicked_button == discard_button:
+                self.historical_label_changes = {}
+            else:
+                return False
+        return True
+
+    def reset(self):
+        """Back to Home: clear the player, the tracks and the review flags."""
+        self.frame_player.clear_frame()
+        self.sorted_tracks = []
+        self.current_detection_index = 0
+        self.confirming_detections = False
+        self.reviewing_history = False
+        self.edit_mode = False
+
+    def splitter_state(self):
+        """The table/player split to remember, or None before Review was first shown."""
+        if getattr(self, "_review_split_ready", False):
+            return self.review_splitter.saveState()
+        return None

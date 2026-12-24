@@ -321,6 +321,13 @@ class HomePage(QWidget):
         return [self.video_list.item(i, 0).data(Qt.ItemDataRole.UserRole)
                 for i in range(self.video_list.rowCount())]
 
+    def reset(self):
+        """Back to Home after a run: empty queue, inputs unlocked, Process relabelled."""
+        self.process_button.setText("Process Videos")
+        self.clear_queue()
+        self.set_inputs_enabled(True)
+        self.update_remove_buttons()  # list is now empty: hides Remove All, disables Process
+
     def clear_queue(self):
         """Empty the video list (the buttons are not touched)."""
         self.video_list.clear()

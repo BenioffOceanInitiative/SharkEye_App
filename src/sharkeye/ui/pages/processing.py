@@ -603,17 +603,7 @@ class ProcessingController(QObject):
             # Show first detection if available
             self.finish_processing()
             # Automatically show review widget after processing
-            self.win.stack_widget.setCurrentWidget(self.win.review_widget)
-            self.win.review_page.confirming_detections = True
-            self.win.review_page.reviewing_history = False
-            self.win.toggle_banner_buttons()
-            self.win.review_page.switch_detection_list(show_historical=True)
-            self.win.review_page.setup_review_dropdown(
-                select_experiment=os.path.basename(self.current_output_dir)
-            )
-            self.win.review_page.edit_mode = False
-            self.win.review_page.render_historical_experiments()
-            self.win.review_page._enable_review_frame_controls()
+            self.win.open_run_review(os.path.basename(self.current_output_dir))
             if tour := getattr(self.win, "_guided_tour", None):
                 tour.on_review_ui_ready()
 

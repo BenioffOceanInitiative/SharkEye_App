@@ -350,7 +350,7 @@ class ReviewTableMixin:
 
         self.toggle_dropdown_display()
 
-        if self.win.stack_widget.currentWidget() == self.win.review_widget:
+        if self.win.is_showing(self):
             # Allow home when there is nothing to confirm (no detections)
             show_home_button = (not confirming) or (not self.sorted_tracks)
             self.win.banner_left_button.setVisible(show_home_button)

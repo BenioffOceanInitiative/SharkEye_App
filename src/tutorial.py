@@ -270,8 +270,8 @@ def count_tracks_in_experiment_dir(experiment_dir: str) -> int:
 
 
 def _has_example_footage(window) -> bool:
-    for row in range(window.video_list.rowCount()):
-        item = window.video_list.item(row, 0)
+    for row in range(window.home_page.video_list.rowCount()):
+        item = window.home_page.video_list.item(row, 0)
         if not item:
             continue
         path = item.data(Qt.ItemDataRole.UserRole)
@@ -287,7 +287,7 @@ def _try_add_example_footage(window) -> bool:
     bundled = example_footage_path()
     if not bundled:
         return False
-    window.add_video_paths([bundled])
+    window.home_page.add_video_paths([bundled])
     return _has_example_footage(window)
 
 
@@ -1278,7 +1278,7 @@ def setup_tutorial_tooltips(window) -> None:
         align="right",
     )
     attach(
-        window.select_videos_button,
+        window.home_page.select_videos_button,
         "Click Select Video(s) to select videos for procesing. We'll load an example video for this tutorial.",
         press_next=False,
         enable_parent=True,
@@ -1287,7 +1287,7 @@ def setup_tutorial_tooltips(window) -> None:
         margin=32,
     )
     attach(
-        window.drone_select,
+        window.home_page.drone_select,
         f"Confirm the drone model. We've selected {GUIDED_DRONE} for this tutorial.",
         press_next=True,
         enable_parent=False,
@@ -1295,21 +1295,21 @@ def setup_tutorial_tooltips(window) -> None:
         align="center",
     )
     attach(
-        window.altitude_input,
+        window.home_page.altitude_input,
         f"Confirm altitude ({GUIDED_ALTITUDE} m) and flight location ({GUIDED_LOCATION}).",
         press_next=True,
         enable_parent=False,
         position="top",
     )
     attach(
-        window.process_button,
+        window.home_page.process_button,
         "Press Process Videos to run detection on the sample video.",
         press_next=False,
         enable_parent=True,
         position="bottom",
     )
     attach(
-        window.frame_player,
+        window.review_page.frame_player,
         "This is the review screen. Here you can inspect and refine the detection results before saving your experiment.",
         press_next=True,
         enable_parent=False,
@@ -1317,7 +1317,7 @@ def setup_tutorial_tooltips(window) -> None:
         position="center",
     )
     attach(
-        window.toggle_display_switch,
+        window.review_page.toggle_display_switch,
         "Click the mask toggle to preview the segmentation mask on this frame.",
         press_next=False,
         enable_parent=True,
@@ -1325,7 +1325,7 @@ def setup_tutorial_tooltips(window) -> None:
         highlight=True,
     )
     attach(
-        window.edit_frame_button,
+        window.review_page.edit_frame_button,
         "This button opens an editor allowing you to manually draw the line segment to be used for length estimation.",
         press_next=True,
         enable_parent=False,
@@ -1333,21 +1333,21 @@ def setup_tutorial_tooltips(window) -> None:
         align="left",
     )
     attach(
-        window.overlay_settings_button,
+        window.review_page.overlay_settings_button,
         "This menu allows you to configure the overlay settings, such as whether to show or hide bounding boxes or confidence values, and the box color and thickness.",
         press_next=True,
         enable_parent=False,
         position="top",
     )
     attach(
-        window.historical_items,
+        window.review_page.historical_items,
         "Each row is one detection from your experiment.",
         press_next=True,
         enable_parent=False,
         position="top",
     )
     attach(
-        window.confirm_detections_button,
+        window.review_page.confirm_detections_button,
         "When you're satisfied with the labels, press Confirm Detections to finish.",
         press_next=False,
         enable_parent=True,
@@ -1377,9 +1377,9 @@ def _table_column_top_rect(table, col: int) -> QRect | None:
 
 def _processing_status_anchor(window) -> QRect | None:
     """Union of status label, timer, and progress bar (in status-label coords)."""
-    status = getattr(window, "progress_status_label", None)
-    timer = getattr(window, "timer_label", None)
-    bar = getattr(window, "progress_bar", None)
+    status = getattr(window.processing, "progress_status_label", None)
+    timer = getattr(window.processing, "timer_label", None)
+    bar = getattr(window.processing, "progress_bar", None)
     parts = [w for w in (status, timer, bar) if w is not None and _qt_is_valid(w) and w.isVisible()]
     if not parts or status is None or not _qt_is_valid(status):
         return None
@@ -1392,8 +1392,8 @@ def _processing_status_anchor(window) -> QRect | None:
 
 
 def _flight_fields_anchor_rect(window) -> QRect | None:
-    altitude = window.altitude_input
-    location = window.flight_location_input
+    altitude = window.home_page.altitude_input
+    location = window.home_page.flight_location_input
     if not _qt_is_valid(altitude) or not _qt_is_valid(location):
         return None
     br = altitude.mapFromGlobal(location.mapToGlobal(QPoint(location.width(), location.height())))
@@ -1483,13 +1483,13 @@ class GuidedTour(QObject):
         self._review_ui_ready = False
 
     def start(self) -> None:
-        self.window.stack_widget.setCurrentWidget(self.window.home_widget)
+        self.window.show_page(self.window.home_page)
         self._install_input_guard()
         try:
-            self.window.stack_widget.currentChanged.disconnect(self._on_stack_changed)
+            self.window.page_changed.disconnect(self._on_stack_changed)
         except TypeError:
             pass
-        self.window.stack_widget.currentChanged.connect(self._on_stack_changed)
+        self.window.page_changed.connect(self._on_stack_changed)
         QTimer.singleShot(150, self._show_current_step)
 
     def _install_input_guard(self) -> None:
@@ -1523,7 +1523,7 @@ class GuidedTour(QObject):
         return False
 
     def _is_cancel_processing_button(self, widget: QWidget) -> bool:
-        cancel = getattr(self.window, "cancel_processsing_button", None)
+        cancel = getattr(self.window.processing, "cancel_processsing_button", None)
         if cancel is None or not _qt_is_valid(cancel):
             return False
         current: QWidget | None = widget
@@ -1588,7 +1588,7 @@ class GuidedTour(QObject):
         self._hide_all_tooltips()
         hide_all_tutorial_tooltips(self.window)
         # Progress tooltip paints on the dialog overlay, not MainWindow.
-        dlg = getattr(self.window, "progress_display_dialog", None)
+        dlg = getattr(self.window.processing, "progress_display_dialog", None)
         if dlg is not None and _qt_is_valid(dlg):
             hide_all_tutorial_tooltips(dlg)
             overlay = getattr(dlg, "_tutorial_overlay", None)
@@ -1710,7 +1710,7 @@ class GuidedTour(QObject):
                 ),
             )
             return
-        if self.window.stack_widget.currentWidget() is not self.window.review_widget:
+        if not self.window.is_showing(self.window.review_page):
             QTimer.singleShot(
                 100,
                 lambda: self._show_review_tooltip(
@@ -1768,7 +1768,7 @@ class GuidedTour(QObject):
         steps[self._step_index]()
 
     def _step_review_past(self) -> None:
-        self.window.stack_widget.setCurrentWidget(self.window.home_widget)
+        self.window.show_page(self.window.home_page)
         self.window.toggle_banner_buttons(review=False)
         self._show_tooltip(self.window.banner_left_button)
 
@@ -1782,25 +1782,25 @@ class GuidedTour(QObject):
         self._show_tooltip(self.window.banner_report_button)
 
     def _step_select_videos(self) -> None:
-        target = self.window.select_videos_button
+        target = self.window.home_page.select_videos_button
         self._show_tooltip(target)
         self._hook_select_videos()
 
     def _step_drone(self) -> None:
-        self.window.update_available_drones(select_drone=GUIDED_DRONE)
-        self._show_tooltip(self.window.drone_select)
+        self.window.home_page.update_available_drones(select_drone=GUIDED_DRONE)
+        self._show_tooltip(self.window.home_page.drone_select)
 
     def _step_flight_details(self) -> None:
-        self.window.altitude_input.setText(GUIDED_ALTITUDE)
-        self.window.flight_location_input.setText(GUIDED_LOCATION)
+        self.window.home_page.altitude_input.setText(GUIDED_ALTITUDE)
+        self.window.home_page.flight_location_input.setText(GUIDED_LOCATION)
         self._show_tooltip(
-            self.window.altitude_input,
+            self.window.home_page.altitude_input,
             anchor_provider=lambda: _flight_fields_anchor_rect(self.window),
         )
 
     def _step_process_videos(self) -> None:
-        self.window.update_remove_buttons()
-        self._show_tooltip(self.window.process_button)
+        self.window.home_page.update_remove_buttons()
+        self._show_tooltip(self.window.home_page.process_button)
         self._hook_process_videos()
 
     def _step_processing(self) -> None:
@@ -1810,12 +1810,12 @@ class GuidedTour(QObject):
     def _try_show_processing_tooltip(self) -> None:
         if self._step_index != self._STEP_PROCESSING:
             return
-        dlg = getattr(self.window, "progress_display_dialog", None)
-        status = getattr(self.window, "progress_status_label", None)
+        dlg = getattr(self.window.processing, "progress_display_dialog", None)
+        status = getattr(self.window.processing, "progress_status_label", None)
         if dlg is None or not dlg.isVisible() or status is None:
             QTimer.singleShot(200, self._try_show_processing_tooltip)
             return
-        cancel_btn = getattr(self.window, "cancel_processsing_button", None)
+        cancel_btn = getattr(self.window.processing, "cancel_processsing_button", None)
         if cancel_btn is not None and _qt_is_valid(cancel_btn):
             cancel_btn.setEnabled(False)
         if not hasattr(status, "tutorial_tooltip"):
@@ -1840,12 +1840,12 @@ class GuidedTour(QObject):
         )
 
     def _step_frame_intro(self) -> None:
-        self.window.stack_widget.setCurrentWidget(self.window.review_widget)
-        self.window.toggle_review_buttons(enable=True)
+        self.window.show_page(self.window.review_page)
+        self.window.review_page.toggle_review_buttons(enable=True)
         QTimer.singleShot(0, self._raise_active_overlays)
         self._show_review_tooltip(
-            self.window.frame_player,
-            anchor_provider=lambda: _frame_center_anchor(self.window.frame_player),
+            self.window.review_page.frame_player,
+            anchor_provider=lambda: _frame_center_anchor(self.window.review_page.frame_player),
             expected_step=self._STEP_FRAME,
         )
 
@@ -1854,7 +1854,7 @@ class GuidedTour(QObject):
         self._mask_saw_on = False
         self._hook_mask_toggle()
         self._show_review_tooltip(
-            self.window.toggle_display_switch,
+            self.window.review_page.toggle_display_switch,
             highlight=True,
             expected_step=self._STEP_MASK_ON,
         )
@@ -1862,15 +1862,15 @@ class GuidedTour(QObject):
     def _step_edit_frame(self) -> None:
         """Show the draw-line control while the mask overlay is still on."""
         mw = self.window
-        mw.stack_widget.setCurrentWidget(mw.review_widget)
+        mw.show_page(mw.review_page)
         # Ensure the button is visible: it appears when the mask is showing.
-        if not getattr(mw, "mask_active", False):
-            if mw.frame_player.has_mask():
-                mw.frame_player.set_mask_visible(True)
+        if not getattr(mw.review_page, "mask_active", False):
+            if mw.review_page.frame_player.has_mask():
+                mw.review_page.frame_player.set_mask_visible(True)
             mw.review_page.mask_active = True
-            mw.update_frame_elements()
-        mw._update_edit_frame_button()
-        btn = mw.edit_frame_button
+            mw.review_page.update_frame_elements()
+        mw.review_page._update_edit_frame_button()
+        btn = mw.review_page.edit_frame_button
         btn.setVisible(True)
         btn.setEnabled(True)
         btn.raise_()
@@ -1882,7 +1882,7 @@ class GuidedTour(QObject):
     def _step_mask_off(self) -> None:
         self._hook_mask_toggle()
         self._show_review_tooltip(
-            self.window.toggle_display_switch,
+            self.window.review_page.toggle_display_switch,
             message="Click the mask toggle again to turn the overlay off and continue.",
             highlight=True,
             expected_step=self._STEP_MASK_OFF,
@@ -1891,21 +1891,21 @@ class GuidedTour(QObject):
     def _prepare_mask_toggle_ui(self) -> None:
         mw = self.window
         mw.review_page.mask_active = False
-        if mw.frame_player.has_mask():
-            mw.frame_player.set_mask_visible(False)
-        switch = mw.toggle_display_switch
+        if mw.review_page.frame_player.has_mask():
+            mw.review_page.frame_player.set_mask_visible(False)
+        switch = mw.review_page.toggle_display_switch
         switch.reset_position(checked=False, animate=False)
         switch.setEnabled(True)
         switch.setVisible(True)
-        mw.update_frame_elements()
+        mw.review_page.update_frame_elements()
         # Raise only the toggle — leave mask/box icons unhighlighted underneath.
         switch.raise_()
 
     def _step_gear(self) -> None:
-        controls = getattr(self.window, "playback_controls", None)
+        controls = getattr(self.window.review_page, "playback_controls", None)
         if controls is not None and _qt_is_valid(controls):
             controls.show()
-        btn = self.window.overlay_settings_button
+        btn = self.window.review_page.overlay_settings_button
         btn.setVisible(True)
         btn.setEnabled(True)
         self._show_review_tooltip(
@@ -1914,8 +1914,8 @@ class GuidedTour(QObject):
         )
 
     def _step_detection_column(self, col: int, message: str, tip_index: int) -> None:
-        self.window.stack_widget.setCurrentWidget(self.window.review_widget)
-        table = self.window.historical_items
+        self.window.show_page(self.window.review_page)
+        table = self.window.review_page.historical_items
         table.show()
         QTimer.singleShot(
             100,
@@ -1936,7 +1936,7 @@ class GuidedTour(QObject):
         )
         if self._step_index != expected_step:
             return
-        table = self.window.historical_items
+        table = self.window.review_page.historical_items
         if table.rowCount() == 0:
             QTimer.singleShot(
                 100,
@@ -1970,7 +1970,7 @@ class GuidedTour(QObject):
         )
 
     def _step_confirm(self) -> None:
-        btn = self.window.confirm_detections_button
+        btn = self.window.review_page.confirm_detections_button
         btn.setVisible(True)
         self._show_review_tooltip(btn, expected_step=self._STEP_CONFIRM)
         self._hook_confirm_detections()
@@ -1979,8 +1979,8 @@ class GuidedTour(QObject):
         btn = self.window.banner_left_button
         # Confirm clears confirming_detections; ensure Home is visible for this tip.
         self.window.review_page.confirming_detections = False
-        if hasattr(self.window, "_apply_review_ui_state"):
-            self.window._apply_review_ui_state()
+        if hasattr(self.window.review_page, "_apply_review_ui_state"):
+            self.window.review_page._apply_review_ui_state()
         btn.setVisible(True)
         tip = getattr(btn, "tutorial_tooltip", None)
         if tip is not None:
@@ -1999,9 +1999,9 @@ class GuidedTour(QObject):
         if self._select_hooked:
             return
         self._select_hooked = True
-        btn = self.window.select_videos_button
+        btn = self.window.home_page.select_videos_button
         try:
-            btn.clicked.disconnect(self.window.select_videos)
+            btn.clicked.disconnect(self.window.home_page.select_videos)
         except TypeError:
             pass
         btn.clicked.connect(self._on_guided_select_videos)
@@ -2015,15 +2015,15 @@ class GuidedTour(QObject):
                 f"Could not find {EXAMPLE_FOOTAGE_FILENAME} under sample_data/.",
             )
             return
-        self.window.update_remove_buttons()
-        self._allow_tooltip_target(self.window.select_videos_button)
+        self.window.home_page.update_remove_buttons()
+        self._allow_tooltip_target(self.window.home_page.select_videos_button)
         self._advance()
 
     def _hook_process_videos(self) -> None:
         if self._process_hooked:
             return
         self._process_hooked = True
-        btn = self.window.process_button
+        btn = self.window.home_page.process_button
         try:
             btn.clicked.disconnect(self.window.home_page.process_requested)
         except TypeError:
@@ -2032,20 +2032,20 @@ class GuidedTour(QObject):
 
     def _on_guided_process(self) -> None:
         self._unhook_process_videos()
-        self.window.toggle_processing()
+        self.window.processing.toggle_processing()
         self._advance()
 
     def _hook_mask_toggle(self) -> None:
         if self._mask_hooked:
             return
         self._mask_hooked = True
-        self.window.toggle_display_switch.clicked.connect(self._on_guided_mask_toggle)
+        self.window.review_page.toggle_display_switch.clicked.connect(self._on_guided_mask_toggle)
 
     def _on_guided_mask_toggle(self, _checked: bool = False) -> None:
         if self._step_index == self._STEP_MASK_ON:
             if not self._mask_saw_on:
                 self._mask_saw_on = True
-                self.window.toggle_display_switch.raise_()
+                self.window.review_page.toggle_display_switch.raise_()
                 self._advance()
             return
         if self._step_index == self._STEP_MASK_OFF:
@@ -2057,9 +2057,9 @@ class GuidedTour(QObject):
         if self._confirm_hooked:
             return
         self._confirm_hooked = True
-        btn = self.window.confirm_detections_button
+        btn = self.window.review_page.confirm_detections_button
         try:
-            btn.clicked.disconnect(self.window.confirm_detections)
+            btn.clicked.disconnect(self.window.review_page.confirm_detections)
         except TypeError:
             pass
         btn.clicked.connect(self._on_guided_confirm)
@@ -2067,7 +2067,7 @@ class GuidedTour(QObject):
     def _on_guided_confirm(self) -> None:
         self._unhook_confirm_detections()
         # confirm_detections returns False on cancel; None/True means success.
-        result = self.window.confirm_detections()
+        result = self.window.review_page.confirm_detections()
         if result is False:
             self._hook_confirm_detections()
             return
@@ -2087,13 +2087,13 @@ class GuidedTour(QObject):
     def _on_guided_return_home(self) -> None:
         self._unhook_return_home()
         was_on_review = (
-            self.window.stack_widget.currentWidget() is self.window.review_widget
+            self.window.is_showing(self.window.review_page)
         )
         self.window.go_to_home()
         # User cancelled an unsaved-changes prompt — stay on this tip.
         if (
             was_on_review
-            and self.window.stack_widget.currentWidget() is self.window.review_widget
+            and self.window.is_showing(self.window.review_page)
         ):
             self._hook_return_home()
             return
@@ -2113,36 +2113,36 @@ class GuidedTour(QObject):
             btn.clicked.disconnect(self.window.go_to_home)
         except TypeError:
             pass
-        if self.window.stack_widget.currentWidget() is self.window.review_widget:
+        if self.window.is_showing(self.window.review_page):
             btn.clicked.connect(self.window.go_to_home)
         self._home_hooked = False
 
     def _unhook_confirm_detections(self) -> None:
         if not self._confirm_hooked:
             return
-        btn = self.window.confirm_detections_button
+        btn = self.window.review_page.confirm_detections_button
         try:
             btn.clicked.disconnect(self._on_guided_confirm)
         except TypeError:
             pass
-        btn.clicked.connect(self.window.confirm_detections)
+        btn.clicked.connect(self.window.review_page.confirm_detections)
         self._confirm_hooked = False
 
     def _unhook_select_videos(self) -> None:
         if not self._select_hooked:
             return
-        btn = self.window.select_videos_button
+        btn = self.window.home_page.select_videos_button
         try:
             btn.clicked.disconnect(self._on_guided_select_videos)
         except TypeError:
             pass
-        btn.clicked.connect(self.window.select_videos)
+        btn.clicked.connect(self.window.home_page.select_videos)
         self._select_hooked = False
 
     def _unhook_process_videos(self) -> None:
         if not self._process_hooked:
             return
-        btn = self.window.process_button
+        btn = self.window.home_page.process_button
         try:
             btn.clicked.disconnect(self._on_guided_process)
         except TypeError:
@@ -2153,7 +2153,7 @@ class GuidedTour(QObject):
     def _unhook_mask_toggle(self) -> None:
         if not self._mask_hooked:
             return
-        switch = self.window.toggle_display_switch
+        switch = self.window.review_page.toggle_display_switch
         try:
             switch.clicked.disconnect(self._on_guided_mask_toggle)
         except TypeError:
@@ -2170,7 +2170,7 @@ class GuidedTour(QObject):
 
     def _finish(self) -> None:
         try:
-            self.window.stack_widget.currentChanged.disconnect(self._on_stack_changed)
+            self.window.page_changed.disconnect(self._on_stack_changed)
         except TypeError:
             pass
         self._unhook_select_videos()
