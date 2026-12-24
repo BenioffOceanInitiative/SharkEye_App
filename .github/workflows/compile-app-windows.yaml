@@ -65,18 +65,11 @@ jobs:
           set -euxo pipefail
           # Every package at the version in the lock (requirements/lock.sh): the same set
           # for both variants except torch/torchvision, which come from the PyTorch index
-<<<<<<< HEAD
           # (+cpu, or +cu118 for the NVIDIA build). As on macOS: opencv-python-headless 5.0.x
           # (replaces ultralytics' opencv-python), PyQt6 < 6.8, PyInstaller 6.21 and
           # setuptools 83. unsafe-best-match: the lock names both PyPI and the PyTorch
           # index, and the PyTorch index mirrors some PyPI packages.
           uv pip sync --system --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
-=======
-          # (+cpu, or +cu118 for the NVIDIA build). opencv-python-headless replaces
-          # ultralytics' opencv-python. unsafe-best-match: the lock names both PyPI and
-          # the PyTorch index, and the PyTorch index mirrors some PyPI packages.
-          uv pip sync --system --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
->>>>>>> ci-fix-packaging
 
       - name: Verify PyTorch wheel matches the variant
         run: |
