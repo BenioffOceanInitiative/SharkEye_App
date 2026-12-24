@@ -22,8 +22,8 @@ class _QSettingsValue:
         self.key = key
         self._mem = None
         try:
-            from PyQt6.QtCore import QSettings
-            self._qs = QSettings("BOSL", "SharkEye_App")
+            from sharkeye.settings import open_store
+            self._qs = open_store()
         except Exception:  # noqa: BLE001 - e.g. a CLI without PyQt6
             self._qs = None
 

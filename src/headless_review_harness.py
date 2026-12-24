@@ -98,13 +98,13 @@ def main():
     # app reads. Useful for exercising the review flow on footage where the shark is
     # faint / briefly visible without permanently changing the user's settings.
     if args.confidence is not None or args.min_frames is not None:
-        from PyQt6.QtCore import QSettings
-        s = QSettings("BOSL", "SharkEye_App")
+        from sharkeye.settings import AppSettings, Key
+        s = AppSettings()
         if args.confidence is not None:
-            s.setValue("confidence_threshold", str(args.confidence))
+            s.set(Key.CONFIDENCE_THRESHOLD, str(args.confidence))
             log(f"[cfg] confidence_threshold -> {args.confidence}")
         if args.min_frames is not None:
-            s.setValue("min_frames", str(args.min_frames))
+            s.set(Key.MIN_FRAMES, str(args.min_frames))
             log(f"[cfg] min_frames -> {args.min_frames}")
         s.sync()
 
@@ -150,19 +150,19 @@ def main():
 
     def setup_home():
         # Configure the home screen the way a user would, then inject the video.
-        window.update_available_drones()
-        idx = window.drone_select.findText(args.drone)
+        window.home_page.update_available_drones()
+        idx = window.home_page.drone_select.findText(args.drone)
         if idx < 0:
             log(f"WARNING: drone {args.drone!r} not found; available: "
-                f"{[window.drone_select.itemText(i) for i in range(window.drone_select.count())]}")
+                f"{[window.home_page.drone_select.itemText(i) for i in range(window.home_page.drone_select.count())]}")
         else:
-            window.drone_select.setCurrentIndex(idx)
-        window.altitude_input.setText(str(args.altitude))
-        window.flight_location_input.setText(str(args.location))
-        window.add_video_paths(videos)
+            window.home_page.drone_select.setCurrentIndex(idx)
+        window.home_page.altitude_input.setText(str(args.altitude))
+        window.home_page.flight_location_input.setText(str(args.location))
+        window.home_page.add_video_paths(videos)
         log(f"queued {len(videos)} video(s): {', '.join(os.path.basename(v) for v in videos)} "
-            f"| drone={window.drone_select.currentText()} "
-            f"| rows={window.video_list.rowCount()}")
+            f"| drone={window.home_page.drone_select.currentText()} "
+            f"| rows={window.home_page.video_list.rowCount()}")
         snap("home_ready")
 
     def poll():
@@ -182,7 +182,7 @@ def main():
         elif phase == "await_model":
             if getattr(window, "model_ready", False):
                 log("model ready -> starting processing")
-                window.toggle_processing()
+                window.processing.toggle_processing()
                 state["phase"] = "processing"
                 state["last_shot"] = now
 
@@ -193,14 +193,14 @@ def main():
                 if dlg is not None:
                     snap("processing", dlg)
                 state["last_shot"] = now
-            # The app switches to review_widget once the last video + postproc finish.
-            if window.stack_widget.currentWidget() is window.review_widget:
+            # The app switches to the review page once the last video + postproc finish.
+            if window.is_showing(window.review_page):
                 log("review screen reached")
                 state["phase"] = "review"
 
         elif phase == "review":
             # Give the review widget a moment to lay out / load GIFs, then capture.
-            snap("review", window.review_widget)
+            snap("review", window.review_page)
             QTimer.singleShot(1500, lambda: exercise_review(window, snap, log,
                                                             lambda: finish(0, "COMPLETE")))
             state["phase"] = "review_wait"
@@ -220,7 +220,7 @@ def main():
 def exercise_review(window, snap, log, done_cb):
     """Interact with the Review screen the way a human would, then screenshot."""
     try:
-        table = window.detection_list
+        table = window.review_page.detection_list
         log(f"[review] detection rows: {table.rowCount()}")
         # Flip the first detection's label via its combo box, if present, to prove
         # the review controls are live and wired.
@@ -230,7 +230,7 @@ def exercise_review(window, snap, log, done_cb):
                 before = combo.currentText()
                 combo.setCurrentIndex((combo.currentIndex() + 1) % combo.count())
                 log(f"[review] changed row0 label {before!r} -> {combo.currentText()!r}")
-        snap("review_interacted", window.review_widget)
+        snap("review_interacted", window.review_page)
     except Exception as e:
         log(f"[review] interaction error: {e}")
     finally:

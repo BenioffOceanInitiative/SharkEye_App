@@ -29,13 +29,15 @@ import signal
 import subprocess
 import sys
 
+from sharkeye.settings import Key
+
 log = logging.getLogger("sharkeye.device")
 
 ENV_DEVICE = "SHARKEYE_DEVICE"
 # Test hook for the startup check: crash | hang | error | wrong (read by mps_probe.py).
 ENV_PROBE_SIMULATE = "SHARKEYE_MPS_PROBE_SIMULATE"
-SETTING_DEVICE = "processing_device"      # auto | mps | cpu
-SETTING_PROBE = "mps_probe_result"        # JSON {"key", "ok", "detail"}
+SETTING_DEVICE = Key.PROCESSING_DEVICE    # auto | mps | cpu
+SETTING_PROBE = Key.MPS_PROBE_RESULT      # JSON {"key", "ok", "detail"}
 DEVICE_CHOICES = ("auto", "mps", "cpu")
 PROBE_FLAG = "--probe-mps"
 # Generous: a cold frozen-app start imports torch from disk and compiles Metal shaders.

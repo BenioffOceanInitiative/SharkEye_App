@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import sys
@@ -38,6 +39,9 @@ from theme import colored_svg_icon, is_dark_mode
 from utility import resource_path
 from log_config import get_logger
 
+from sharkeye.domain.drones import DEFAULT_DRONE_SETTINGS
+from sharkeye.settings import AppSettings, Key
+
 logger = get_logger("sharkeye.editor")
 
 # Inset used by `_position_overlays` between content_rect and chrome panels.
@@ -46,27 +50,15 @@ OVERLAY_MARGIN = 8
 
 
 def _default_drone_settings() -> dict:
-    return {
-        "Mavic 2 Pro": {
-            "Resolution": {
-                "(2688, 1512)": math.radians(73),
-            },
-        },
-        "Air 2S": {
-            "Resolution": {
-                "(2688, 1512)": math.radians(63.5),
-                "(5472, 3078)": math.radians(82.9),
-            },
-        },
-    }
+    return copy.deepcopy(DEFAULT_DRONE_SETTINGS)
 
 
 def load_drone_settings(settings_obj: QSettings | None = None) -> dict:
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
-    value = settings_obj.value("drone_settings")
+    settings_obj = AppSettings.wrap(settings_obj)
+    value = settings_obj.stored(Key.DRONE_SETTINGS)
     if not value:
         defaults = _default_drone_settings()
-        settings_obj.setValue("drone_settings", json.dumps(defaults))
+        settings_obj.drone_settings = defaults
         return defaults
     try:
         return json.loads(value)
@@ -81,20 +73,7 @@ def format_length_feet(length_ft: float) -> str:
 
 def load_annotation_color(settings_obj: QSettings | None = None) -> QColor:
     """Load the bounding-box annotation color from settings (RGB, default neon orange)."""
-    settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
-    default_color = (255, 96, 31)
-    color_str = settings_obj.value(
-        "annotation_color",
-        f"{default_color[0]},{default_color[1]},{default_color[2]}",
-    )
-    color_parts = str(color_str).split(",")
-    if len(color_parts) == 3:
-        try:
-            r, g, b = (int(part.strip()) for part in color_parts)
-            return QColor(r, g, b)
-        except ValueError:
-            pass
-    return QColor(*default_color)
+    return QColor(*AppSettings.wrap(settings_obj).annotation_color)
 
 
 def _overlay_button_style() -> str:
@@ -753,7 +732,7 @@ class FrameLineEditorWidget(QWidget):
     ):
         super().__init__(parent)
         self._image_path: Path | None = None
-        self._settings_obj = settings_obj or QSettings("BOSL", "SharkEye_App")
+        self._settings_obj = AppSettings.wrap(settings_obj)
         self._drone_settings = load_drone_settings(self._settings_obj)
         self._default_altitude = drone_altitude
         self._initial_drone = initial_drone
@@ -991,7 +970,7 @@ class FrameLineEditorWidget(QWidget):
         self._position_overlays()
 
     def _populate_initial_drone(self) -> None:
-        preferred_drone = self._initial_drone or self._settings_obj.value("last_drone_type")
+        preferred_drone = self._initial_drone or self._settings_obj.last_drone_type
         if preferred_drone:
             index = self._drone_select.findText(str(preferred_drone))
             if index >= 0:

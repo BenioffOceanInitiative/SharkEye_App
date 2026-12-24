@@ -1,11 +1,9 @@
-"""Report-a-problem dialog: collect feedback and POST it as JSON."""
+"""Report-a-problem dialog: collect feedback and POST it as JSON.
+
+The POST runs on a background thread (sharkeye.services.feedback.send_feedback), so
+the GUI stays responsive for its up-to-30 s timeout."""
 
 from __future__ import annotations
-
-import json
-import os
-import subprocess
-import sys
 
 from PyQt6.QtWidgets import (
     QDialog,
@@ -19,70 +17,18 @@ from PyQt6.QtWidgets import (
 )
 
 from log_config import get_logger
-from utility import read_local_doc_version, resource_path
+# The payload and the POST are a Qt-free service; re-exported for existing callers.
+from sharkeye.services.feedback import (  # noqa: F401
+    FEEDBACK_ENDPOINT,
+    FEEDBACK_MAX_CHARS,
+    build_feedback_payload,
+    get_commit_hash,
+    send_feedback,
+    submit_feedback_payload,
+)
+from sharkeye.ui.background import BackgroundTask
 
 logger = get_logger("sharkeye.feedback")
-
-FEEDBACK_ENDPOINT = (
-    "https://us-central1-sharkeye-329715.cloudfunctions.net/sign-up"
-    "?request=report_feedback"
-)
-
-FEEDBACK_MAX_CHARS = 750
-
-
-def get_commit_hash() -> str:
-    """Best-effort commit SHA: bundled version.json, then env, then git HEAD."""
-    try:
-        with open(resource_path("version.json"), encoding="utf-8") as f:
-            data = json.load(f)
-        commit = data.get("commit") if isinstance(data, dict) else None
-        if commit:
-            return str(commit)
-    except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError, ValueError):
-        pass
-
-    env_sha = os.environ.get("GITHUB_SHA", "").strip()
-    if env_sha:
-        return env_sha
-
-    try:
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
-            capture_output=True,
-            text=True,
-            check=True,
-            **kwargs,
-        )
-        return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def build_feedback_payload(feedback: str) -> dict:
-    return {
-        "name": "",
-        "email": "",
-        "feedback": feedback,
-        "commit_hash": get_commit_hash(),
-        "help_docs_version": read_local_doc_version(),
-    }
-
-
-def submit_feedback_payload(payload: dict) -> None:
-    """POST the feedback JSON to the Cloud Function."""
-    if not FEEDBACK_ENDPOINT:
-        print(json.dumps(payload, indent=2))
-        return
-
-    import requests
-
-    response = requests.post(FEEDBACK_ENDPOINT, json=payload, timeout=30)
-    response.raise_for_status()
 
 
 class ReportProblemDialog(QDialog):
@@ -90,6 +36,7 @@ class ReportProblemDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self._sending = False
         self.setWindowTitle("Report a Problem")
         self.setMinimumWidth(480)
         self.resize(520, 520)
@@ -123,7 +70,7 @@ class ReportProblemDialog(QDialog):
             self.feedback_edit.blockSignals(False)
             text = text[:FEEDBACK_MAX_CHARS]
         self.feedback_label.setText(f"Feedback ({FEEDBACK_MAX_CHARS - len(text)} characters remaining):")
-        self.share_button.setEnabled(bool(text.strip()))
+        self.share_button.setEnabled(bool(text.strip()) and not self._sending)
 
     def _share_feedback(self) -> None:
         feedback = self.feedback_edit.toPlainText().strip()
@@ -131,24 +78,35 @@ class ReportProblemDialog(QDialog):
             QMessageBox.warning(self, "Feedback Required", "Please enter your feedback.")
             return
 
-        payload = build_feedback_payload(feedback)
+        # Off the GUI thread; one send at a time.
+        self._sending = True
+        self.share_button.setEnabled(False)
+        self._task = BackgroundTask(lambda: send_feedback(feedback), name="sharkeye-feedback")
+        self._task.start(self._on_feedback_sent, self._on_feedback_failed)
 
-        try:
-            submit_feedback_payload(payload)
-        except Exception as exc:
-            logger.error(f"Feedback submission failed: {exc}")
-            QMessageBox.critical(
-                self,
-                "Send Failed",
-                f"Could not share feedback with the team:\n{exc}",
-            )
-            return
+    def _on_feedback_failed(self, message: str) -> None:
+        self._sending = False
+        self._task = None
+        self.share_button.setEnabled(bool(self.feedback_edit.toPlainText().strip()))
+        logger.error(f"Feedback submission failed: {message}")
+        if not self.isVisible():
+            return  # the dialog was closed while sending
+        QMessageBox.critical(
+            self,
+            "Send Failed",
+            f"Could not share feedback with the team:\n{message}",
+        )
 
+    def _on_feedback_sent(self, payload: dict) -> None:
+        self._sending = False
+        self._task = None
         logger.info(
             "Feedback submitted (commit=%s, docs=%s)",
             payload["commit_hash"],
             payload["help_docs_version"],
         )
+        if not self.isVisible():
+            return  # the dialog was closed while sending
         QMessageBox.information(
             self,
             "Thank You",

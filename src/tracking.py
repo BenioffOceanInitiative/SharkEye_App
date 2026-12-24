@@ -7,8 +7,8 @@ the offscreen harness, the embedded ``mass_prediction`` batch, and the standalon
 ``headless_prediction`` CLI — imports the tracker and length helpers from here so a
 fix lands once instead of in N copies.
 
-This module is intentionally PyQt-free at import time: QSettings is imported lazily
-inside ``CustomTracker.__init__`` only when detection thresholds are not passed in, so
+This module is intentionally PyQt-free at import time: the settings store is opened
+lazily (sharkeye.settings) inside ``CustomTracker.__init__`` only when detection thresholds are not passed in, so
 the headless CLI can use it without a hard Qt dependency.
 """
 
@@ -25,9 +25,8 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from log_config import get_logger
-from segmentation.segmentation_model import (
-    segment_box, find_pixel_length, calculate_shark_length_from_pixel, draw_mask,
-)
+# segmentation.segmentation_model (SAM: torch + segment_anything) is imported inside
+# CustomTracker.segment_track, so importing this module does not load torch.
 
 logger = get_logger("sharkeye.tracking")
 
@@ -51,34 +50,21 @@ def downscale_to_fit(frame, max_w, max_h):
                       interpolation=cv2.INTER_LINEAR)
 
 # Default drone field of view (radians); used only when a drone/resolution can't be
-# resolved. ~73 degrees; matches segmentation's FOV_RADIANS.
-DEFAULT_FOV_RADIANS = 1.274090354
+# resolved. ~73 degrees (sharkeye.domain.measurement).
+from sharkeye.domain.measurement import DEFAULT_FOV_RADIANS  # noqa: E402
 
-# Drone -> resolution -> horizontal FOV (radians). Moved here from sharkeye_app so the GUI,
-# mass_prediction, and the headless CLI resolve the SAME per-video FOV (which the length
-# math depends on) instead of the CLIs silently defaulting. Keep in sync with the GUI's
-# editable drone map (seeded into QSettings); load_drone_settings prefers that map.
-DEFAULT_DRONE_SETTINGS = {
-    "Mavic 2 Pro": {
-        "Resolution": {
-            "(2688, 1512)": math.radians(73)
-        }
-    },
-    "Air 2S": {
-        "Resolution": {
-            "(2688, 1512)": math.radians(63.5),
-            "(5472, 3078)": math.radians(82.9)
-        }
-    }
-}
+# Drone -> resolution -> horizontal FOV (radians), shared by the GUI, mass_prediction and
+# the headless CLI so they resolve the SAME per-video FOV (which the length math depends
+# on). Defined in sharkeye.domain.drones; load_drone_settings prefers the user's map.
+from sharkeye.domain.drones import DEFAULT_DRONE_SETTINGS, resolution_key  # noqa: E402
 
 
 def load_drone_settings():
     """Return the drone->resolution->FOV map: the GUI-seeded QSettings map if present,
     else the built-in defaults. PyQt is imported lazily so the headless CLI needs no Qt."""
     try:
-        from PyQt6.QtCore import QSettings
-        raw = QSettings("BOSL", "SharkEye_App").value("drone_settings")
+        from sharkeye.settings import AppSettings, Key
+        raw = AppSettings().stored(Key.DRONE_SETTINGS)
         if raw:
             return json.loads(raw)
     except Exception:
@@ -94,44 +80,18 @@ def resolve_fov_radians(drone, width, height, drone_settings=None):
     should keep the default FOV (and probably warn)."""
     settings = drone_settings if drone_settings is not None else load_drone_settings()
     try:
-        return float(settings[drone]["Resolution"][f"({width}, {height})"])
+        return float(settings[drone]["Resolution"][resolution_key(width, height)])
     except (KeyError, TypeError, ValueError):
         return None
 
-# --- Length-calibration constants (moved verbatim from sharkeye_app) ---
-DRONE_ALTITUDE_M = 40
-SENSOR_WIDTH_MM = 13.2
-FOCAL_LENGTH_MM = 28
-MODEL_WIDTH = MODEL_HEIGHT = 640
-ORIGINAL_WIDTH, ORIGINAL_HEIGHT = 2688, 1512
-ASPECT_RATIO = ORIGINAL_WIDTH / ORIGINAL_HEIGHT
-
-# --- Length / GSD helpers (moved verbatim from sharkeye_app) ---
-def calculate_gsd(altitude, sensor_width, focal_length, image_width):
-    """Calculate Ground Sample Distance (GSD)"""
-    return (altitude * sensor_width) / (focal_length * image_width)
-
-GSD = calculate_gsd(DRONE_ALTITUDE_M, SENSOR_WIDTH_MM, FOCAL_LENGTH_MM, MODEL_WIDTH)
-
-def calculate_shark_length(bbox):
-    """Calculate shark length in feet based on bounding box"""
-    _, _, _, height = bbox
-    adjusted_height = height * (MODEL_HEIGHT / MODEL_WIDTH)
-    length_m = adjusted_height * GSD
-    # depth_correction_factor = (1 + DRONE_ALTITUDE_M) / DRONE_ALTITUDE_M
-    return length_m * 3.28084 # * depth_correction_factor  # Convert meters to feet
-
-def calculate_bbox_area(bbox):
-    """Calculate area of bbox detection"""
-    _, _, width, height = bbox
-    return width * height
-
-def calculate_adjusted_shark_length(length_raw):
-    """Calculate adjusted shark length in feet using correction factors"""
-    asl_correction_factor = 1
-    depth_correction_factor = (1 + DRONE_ALTITUDE_M)/DRONE_ALTITUDE_M
-    length_adj = length_raw * asl_correction_factor * depth_correction_factor
-    return length_adj
+# --- Length calibration: one implementation in sharkeye.domain.measurement, re-exported
+# here so existing `from tracking import ...` callers keep working.
+from sharkeye.domain.measurement import (  # noqa: E402
+    DRONE_ALTITUDE_M, SENSOR_WIDTH_MM, FOCAL_LENGTH_MM, MODEL_WIDTH, MODEL_HEIGHT,
+    ORIGINAL_WIDTH, ORIGINAL_HEIGHT, ASPECT_RATIO, FEET_PER_METER,
+    calculate_gsd, GSD, calculate_shark_length, calculate_bbox_area,
+    calculate_adjusted_shark_length, calculate_shark_length_from_pixel, ground_pixel_size_m,
+)
 
 
 class CustomTracker:
@@ -170,12 +130,12 @@ class CustomTracker:
         # module PyQt-free at import time.
         if min_frames is None or confidence_threshold is None:
             try:
-                from PyQt6.QtCore import QSettings
-                _s = QSettings("BOSL", "SharkEye_App")
+                from sharkeye.settings import AppSettings, Key
+                _s = AppSettings()
                 if min_frames is None:
-                    min_frames = _s.value("min_frames", "5")
+                    min_frames = _s.get(Key.MIN_FRAMES)
                 if confidence_threshold is None:
-                    confidence_threshold = _s.value("confidence_threshold", "0.40")
+                    confidence_threshold = _s.get(Key.CONFIDENCE_THRESHOLD)
             except Exception:
                 pass
 
@@ -227,17 +187,15 @@ class CustomTracker:
     def _pixel_size_m(self, frame_width, frame_height):
         """Meters-per-pixel on the ground for THIS video's camera geometry.
 
-        Same derivation SAM's ``calculate_shark_length_from_pixel`` uses: project the
+        The same function SAM's ``calculate_shark_length_from_pixel`` uses: project the
         drone field of view onto the ground and divide by the frame's pixel width. Uses
         the per-video ``fov_radians`` / ``drone_altitude`` / actual frame size — NOT the
         stale module-level ``GSD`` constant, which was fixed at import for a 640px-wide
         image and a default FOV and over-reported length ~2.6x. Unifying the bbox
         estimator onto this calibration makes the bbox length agree with SAM.
         """
-        aspect_ratio = frame_width / frame_height
-        long_side = ((2 * aspect_ratio * self.drone_altitude * math.tan(self.fov_radians / 2))
-                     / math.sqrt(1 + aspect_ratio ** 2))
-        return long_side / frame_width
+        return float(ground_pixel_size_m(frame_width, frame_height,
+                                         self.drone_altitude, self.fov_radians))
 
     def _bbox_length_ft(self, bbox, frame_width, frame_height):
         """Length (feet) of a detection box using the per-video ground pixel size.
@@ -251,7 +209,7 @@ class CustomTracker:
         """
         _, _, w, h = bbox
         diag_px = math.hypot(w, h)
-        return diag_px * self._pixel_size_m(frame_width, frame_height) * 3.28084
+        return diag_px * self._pixel_size_m(frame_width, frame_height) * FEET_PER_METER
 
     def update(self, detections, frame, timestamp):
         active_tracks = set()
@@ -471,6 +429,8 @@ class CustomTracker:
         seg_bbox = track.get('best_pos') or track['positions'][0]
         if seg_frame is None:
             return False
+
+        from segmentation.segmentation_model import segment_box, find_pixel_length, draw_mask
 
         x, y, w, h = seg_bbox
         # SAM (and draw_mask) expect RGB; seg_frame is BGR from the decoder.
