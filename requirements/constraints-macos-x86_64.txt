@@ -1,0 +1,9 @@
+# Intel Mac. PyTorch stopped publishing Intel macOS wheels after torch 2.2.2, which is
+# built against NumPy 1.x, hence numpy 1.26.4. OpenCV is held below 4.12 (4.11 has no
+# libavdevice of its own; see CLAUDE.md).
+numpy==1.26.4
+opencv-python-headless>=4.8,<4.12
+PyQt6<6.8
+PyQt6-Qt6<6.8
+pyinstaller==6.21.0
+setuptools==83.0.0

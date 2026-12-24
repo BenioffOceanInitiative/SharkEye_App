@@ -1,0 +1,6 @@
+# Not bundled in the app: building it and the CI / maintenance scripts.
+pyinstaller            # SharkEye.spec
+setuptools             # see constraints: PyInstaller's pkg_resources hook
+google-cloud-storage   # download_models_from_gcs.py, update_build_in_bucket.py,
+                       # src/manage_version.py, src/build_logging.py, utility.post_help_docs
+                       # (SharkEye.spec excludes google.cloud from the app)

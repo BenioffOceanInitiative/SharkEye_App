@@ -47,35 +47,30 @@ jobs:
           py_machine=$(python -c "import platform; print(platform.machine())")
           [ "$py_machine" = "arm64" ] || (echo "Unexpected Python machine: $py_machine" >&2; exit 1)
 
+      - name: Install uv
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "uv==0.14.0"
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+
+      - name: Cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements/lock-macos-arm64.txt') }}
+
       - name: Install dependencies
         shell: bash
         run: |
           set -euxo pipefail
-          python -m pip install --upgrade pip wheel
-          # Pin torch AND torchvision as a matched pair. Pinning torch alone does
-          # nothing: requirements.txt pulls the latest torchvision (via ultralytics),
-          # which then upgrades torch past the pin. Bump both together, deliberately.
-          pip install torch==2.14.1 torchvision==0.29.2
-          pip install -r requirements.txt
-          python -c "import torch, torchvision; print('torch', torch.__version__, 'torchvision', torchvision.__version__); assert torch.__version__.startswith('2.14.1') and torchvision.__version__.startswith('0.29.2'), 'torch/torchvision pin was overridden'"
-          # Pin setuptools + pyinstaller to a combo verified to boot: newer setuptools
-          # removes pkg_resources entirely, so PyInstaller does NOT bundle its
-          # pkg_resources runtime hook (which crashes with "module 'pkg_resources'
-          # has no attribute 'NullProvider'" on the transitional stub versions).
-          pip install "setuptools==83.0.0" "pyinstaller==6.21.0" "PyQt6<6.8" "PyQt6-Qt6<6.8" "numpy>2"
-          pip show numpy setuptools
-
-      - name: Swap OpenCV for the headless build
-        shell: bash
-        run: |
-          set -euxo pipefail
-          # ultralytics pulls the desktop opencv-python (HighGUI, plus Qt libs on macOS).
-          # The app never opens a cv2 window, so ship it headless. Held below 5.1:
-          # 5.1.0.95 ships only macosx_15_0 arm64 wheels, which would raise the app's
-          # minimum macOS from 14 to 15 (5.0.x / 4.14 are macosx_13_0).
-          python -m pip uninstall -y opencv-python
-          python -m pip install "opencv-python-headless<5.1"
-          python -c "import cv2; print('cv2', cv2.__version__)"
+          # Every package at the version in the lock (requirements/lock.sh makes it from
+          # requirements.txt + requirements/constraints-macos-arm64.txt): torch 2.14.1 +
+          # torchvision 0.29.2 as a matched pair, opencv-python-headless < 5.1 instead of
+          # ultralytics' opencv-python, PyInstaller 6.21 + setuptools 83 (verified to
+          # boot), PyQt6 < 6.8. To change a version, edit the inputs and rerun lock.sh.
+          uv pip sync --python python requirements/lock-macos-arm64.txt
+          python -c "import torch, torchvision, cv2; print('torch', torch.__version__, 'torchvision', torchvision.__version__, 'cv2', cv2.__version__); assert torch.__version__.startswith('2.14.1') and torchvision.__version__.startswith('0.29.2'), 'torch/torchvision pin was overridden'"
 
       - name: Check the minimum macOS of bundled native libraries
         shell: bash

@@ -1,18 +1,31 @@
 # Setup
-Setup a Virtual Environment
-```
-python -m venv ocean
-```
+SharkEye runs on Python 3.11 with the exact package versions the release build of your
+platform uses (`requirements/lock-<platform>.txt`). With [uv](https://docs.astral.sh/uv/)
+installed, one command creates the `ocean` virtual environment (uv fetches Python 3.11
+if needed, whatever Python your system has):
 
-Activate Virtual Environment
+macOS
 ```
+requirements/setup-dev.sh
 source ocean/bin/activate
 ```
 
-Install Python Libraries
+Windows (PowerShell; `cu118` instead of `cpu` for an NVIDIA GPU)
 ```
-pip install -r requirements.txt
+uv venv --python 3.11 ocean
+uv pip sync --python ocean\Scripts\python.exe --index-strategy unsafe-best-match requirements\lock-windows-cpu.txt
+ocean\Scripts\activate
 ```
+
+Without uv: `python3.11 -m venv ocean`, activate it, then
+`pip install --no-deps -r requirements/lock-macos-arm64.txt` (or your platform's lock; `--no-deps` keeps pip from adding the desktop opencv-python that ultralytics asks for; Windows
+locks need `--extra-index-url https://download.pytorch.org/whl/cpu`).
+
+Where the versions come from: `requirements.txt` lists what the app imports,
+`requirements/tools.txt` what building and the CI scripts need, and
+`requirements/constraints-<platform>.txt` the deliberate pins (torch, OpenCV, PyQt6,
+PyInstaller). `requirements/lock.sh` turns them into the lock files; CI installs from the
+same locks. To change a version, edit an input, run `requirements/lock.sh`, and rebuild.
 
 Install Model Weights
 ```
