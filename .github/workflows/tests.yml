@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          uv pip sync --python python requirements/lock-macos-arm64.txt
+          uv pip sync --system requirements/lock-macos-arm64.txt
 
       - name: Run the tests
         shell: bash
