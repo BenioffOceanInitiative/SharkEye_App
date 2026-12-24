@@ -206,10 +206,12 @@ def warn_on_libav_collision():
     """Best-effort: warn once if OpenCV and PyAV bundle mismatched libav builds.
 
     cv2 and PyAV each ship their own ``libav*`` dylibs; when their major versions differ,
-    duplicate native symbols can cause crashes — the ``objc[...] implemented in both`` lines
-    at startup are exactly this condition. Benign in dev, a real hazard in the frozen build
-    (a native abort leaves nothing but a crash code). This records the mismatch in the log
-    instead of leaving it buried in objc noise. Idempotent; never raises.
+    duplicate native symbols can cause crashes, so this records the mismatch in the log.
+    It is not what the ``objc[...] Class AVFFrameReceiver ... implemented in both`` lines
+    at startup are: those come from both packages bundling libavdevice (OpenCV >= 4.12
+    does; 4.11 does not), appear even when the two FFmpeg versions are identical, and
+    name only FFmpeg's camera/screen-capture classes, which the app never uses (see
+    CLAUDE.md, Build maintenance). Idempotent; never raises.
     """
     global _libav_check_done
     if _libav_check_done:
