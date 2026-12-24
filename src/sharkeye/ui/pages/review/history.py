@@ -5,7 +5,7 @@ from pathlib import Path
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QLineEdit, QMessageBox, QPushButton,
-                             QTableWidgetItem, QVBoxLayout)
+                             QVBoxLayout)
 
 from log_config import get_logger
 from utility import resource_path
@@ -13,93 +13,81 @@ import review_status as rs
 from theme import FLAT_ICON_BUTTON, colored_svg_icon, theme_icon_color
 
 from sharkeye.formatting import _csv_value_is_empty
-from sharkeye.storage.experiment import (format_experiment_date, read_experiment_note,
-                                         write_experiment_note)
+from sharkeye.storage.experiment import read_experiment_note, write_experiment_note
 from sharkeye.ui.pages.common import experiment_store
 from sharkeye.ui.widgets import TrackingComboBox
+from sharkeye.ui.pages.review import tree as tcol
 
 logger = get_logger("sharkeye.app")
 
 
 class HistoryMixin:
-    def _insert_historical_row(self, exp_date, item):
-        """Append one track row (built by render_historical_experiments) to the table."""
+    def _insert_historical_row(self, video_item, item):
+        """Add one shark row (built by render_historical_experiments) under its video."""
+        tree = self.historical_items
         label = item['label']
         conf_longest = item['confidence']
         status = item['review_status']
-        row_position = self.historical_items.rowCount()
-        self.historical_items.insertRow(row_position)
-        values = [
-            exp_date,
-            item['video_basename'],
+        values = (
             str(item['track_id']),
             item['time_str'],
             f"{conf_longest:.2f}",
             f"{item['display_length']:.1f}ft",
-            label
-        ]
+        )
+        info = {
+            'experiment': self.current_experiment,
+            'video_path': item['video_path'],
+            'video_basename': item['video_basename'],
+            'csv_name': item['csv_name'],
+            'track_id': item['track_id'],
+            'review_status': status,
+            'confidence': conf_longest,
+        }
+        track = tree.add_track(video_item, values, info)
+
         status_tip = f"Review status: {status}"
         if rs.is_low_confidence_label(label):
             status_tip += " (below the detection threshold: pick a label)"
+        for col in (tcol.COL_ID, tcol.COL_TIME, tcol.COL_CONF, tcol.COL_LENGTH):
+            track.setToolTip(col, status_tip)
+        if conf_longest < 0.65:
+            track.setForeground(tcol.COL_CONF, QColor('red'))
 
-        for col, value in enumerate(values):
-            if col == 6:
-                # Creates dropdown for label
-                combo = TrackingComboBox()
-                self.populate_label_combo(combo, label)
-                # The SAVED label: picking it again cancels a pending edit (update_label),
-                # even after a re-render that shows the pending label.
-                combo.previous_text = item.get('saved_label', label)
-                if combo.findText(combo.previous_text) < 0:
-                    combo.addItem(combo.previous_text)  # e.g. "Low confidence"
-                combo.setToolTip(status_tip)
-                combo.currentIndexChanged.connect(
-                    lambda _index, combo=combo, row=row_position: self.update_label(combo, row)
-                )
-                self.historical_items.setCellWidget(row_position, col, combo)
-            else:
-                cell = QTableWidgetItem(value)
-                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                # Make cell selectable but not editable (prevents editing on double-click)
-                cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
-                cell.setToolTip(status_tip)
-                if col == 4 and conf_longest < 0.65:
-                    cell.setForeground(QColor('red'))
-                self.historical_items.setItem(row_position, col, cell)
-
-        # Hide "Experiment" and "ID" Columns
-        self.historical_items.setColumnHidden(0, True)
-        self.historical_items.setColumnHidden(2, True)
-
-        first = self.historical_items.item(row_position, 0)
-        first.setData(
-            Qt.ItemDataRole.UserRole,
-            (self.current_experiment, item['video_path'], item['csv_name'], item['track_id'])
+        # Label dropdown
+        combo = TrackingComboBox()
+        self.populate_label_combo(combo, label)
+        # The SAVED label: picking it again cancels a pending edit (update_label),
+        # even after a re-render that shows the pending label.
+        combo.previous_text = item.get('saved_label', label)
+        if combo.findText(combo.previous_text) < 0:
+            combo.addItem(combo.previous_text)  # e.g. "Low confidence"
+        combo.setToolTip(status_tip)
+        combo.currentIndexChanged.connect(
+            lambda _index, combo=combo: self.update_label(combo, -1)
         )
-        first.setData(self.REVIEW_STATUS_ROLE, status)
+        tree.setItemWidget(track, tcol.COL_LABEL, combo)
 
-        # Create delete button
+        # Delete button
         del_button = QPushButton("")
         del_button.setIcon(colored_svg_icon(resource_path("assets/images/trash-fill.svg"), theme_icon_color()))
         del_button.setStyleSheet(FLAT_ICON_BUTTON)
+        del_button.setToolTip(f"Delete track {item['track_id']}")
         del_button.clicked.connect(self.mark_for_deletion)
-        self.historical_items.setCellWidget(row_position, 7, del_button)
+        tree.setItemWidget(track, tcol.COL_DELETE, del_button)
+        return track
 
     def render_historical_experiments(self):
         # Render Historical Experiments and add to List
-        self.historical_items.setRowCount(0)
-        self.historical_items.clearContents()
-        
+        self.historical_items.clear_tracks()
+
         experiment_folder = self.review_dropdown.currentData(Qt.ItemDataRole.UserRole)
         if not experiment_folder:
             self.toggle_review_buttons(enable=False)
             return
 
         self.current_experiment = experiment_folder
-        exp_date = format_experiment_date(self.current_experiment, to_human=True)
 
         store = experiment_store()
-        labels = ['Experiment', 'Video', 'ID', 'Time', 'Confidence', 'Length', 'Label', '']
 
         try:
             # newest-first
@@ -170,25 +158,31 @@ class HistoryMixin:
                     except Exception as e:
                         logger.error(f"Error creating historical row item from {csv_path}: {e}")
 
-            # Review order: lowest confidence first by default (where the model is least
-            # sure), or the original per-video CSV order.
-            for item in rs.order_review_rows(review_rows, self._review_order()):
-                try:
-                    self._insert_historical_row(exp_date, item)
-                except Exception as e:
-                    logger.error(f"Error creating historical row for track {item.get('track_id')}: {e}")
+            # One row per video, its sharks beneath it. The review order (lowest
+            # confidence first by default, or order seen in the video) applies to the
+            # sharks within each video.
+            collapsed = getattr(self, "_collapsed_videos", set())
+            for video_path, video_rows in rs.group_review_rows(review_rows, self._review_order()):
+                video_item = self.historical_items.add_video(
+                    video_path, video_rows[0]['video_basename'] if video_rows else "")
+                for item in video_rows:
+                    try:
+                        self._insert_historical_row(video_item, item)
+                    except Exception as e:
+                        logger.error(f"Error creating historical row for track {item.get('track_id')}: {e}")
+                if video_item.childCount() == 0:
+                    self.historical_items.takeTopLevelItem(
+                        self.historical_items.indexOfTopLevelItem(video_item))
+                    continue
+                video_item.setExpanded((self.current_experiment, video_path) not in collapsed)
 
-
-            # configure headers and resizing once
-            self.historical_items.setHorizontalHeaderLabels(labels)
-            self._size_review_columns(self.historical_items)
+            self._refresh_video_summaries()
+            self.historical_items.size_columns()
 
             self.switch_detection_list(show_historical=True)
             # self.reviewing_history = True
             self._update_unreviewed_count()
 
-            detections_present = self.historical_items.rowCount() > 0
-            
             # self.toggle_review_buttons(enable=detections_pres6ent)
             self.show_confidence_warning()
             self.toggle_dropdown_display()
@@ -204,10 +198,20 @@ class HistoryMixin:
             # self.reviewing_history = True
 
     def _select_first_historical_row(self):
-        if self.historical_items.rowCount() > 0:
-            self.historical_items.setCurrentCell(0, 0)
-            self.current_detection_index = 0
-            self.show_historical_gif()
+        tree = self.historical_items
+        first = tree.select_first_track(notify=False)
+        if first is not None:
+            self._on_track_changed(first)
+
+    def _on_video_collapsed(self, item):
+        if self.historical_items.is_video(item):
+            self._collapsed_videos.add((getattr(self, "current_experiment", None),
+                                        item.data(0, tcol.INFO_ROLE)))
+
+    def _on_video_expanded(self, item):
+        if self.historical_items.is_video(item):
+            self._collapsed_videos.discard((getattr(self, "current_experiment", None),
+                                            item.data(0, tcol.INFO_ROLE)))
 
     def setup_review_dropdown(self, select_experiment=None, select_newest=False):
         store = experiment_store()

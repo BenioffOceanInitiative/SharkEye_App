@@ -230,7 +230,9 @@ class ProcessingDevicePage(QWidget):
 
     def refresh_current(self):
         choice = current_device_choice()
-        text = (f"In use now: {choice.label} ({choice.reason})." if choice
+        # The only place the device and the reason are shown (the main window's
+        # status-bar "Device:" label was removed on 2026-12-24).
+        text = (f"In use now: {choice.label}\nWhy: {choice.reason}" if choice
                 else "In use now: not decided yet (models are still loading).")
         if os.environ.get("SHARKEYE_DEVICE", "").strip().lower() not in ("", "auto"):
             text += (f"\nThe SHARKEYE_DEVICE environment variable is set to "

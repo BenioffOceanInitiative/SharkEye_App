@@ -1046,7 +1046,12 @@ class MainWindow(QMainWindow):
         settings_dialog = SettingsDialog(self.settings_obj, self)
         settings_dialog.settings_updated.connect(self.home_page.update_available_drones)
         settings_dialog.detection_labels_page.labels_updated.connect(self.review_page.refresh_label_combos)
-        settings_dialog.exec()
+        # Kept while open so a device chosen meanwhile refreshes the Processing Device page.
+        self.settings_dialog = settings_dialog
+        try:
+            settings_dialog.exec()
+        finally:
+            self.settings_dialog = None
         # Pick up a default-speed change made in Playback Settings without needing a restart.
         if hasattr(self.review_page, "speed_cycle_button"):
             self.review_page.frame_player.set_speed(self.review_page.playback_speed)
@@ -1170,6 +1175,8 @@ class MainWindow(QMainWindow):
         if help_window is None or not help_window.isVisible():
             self._help_docs_window = HelpDocsWindow(guide_path, parent=self)
             self._help_docs_window.replay_tutorial_requested.connect(self.replay_tutorial)
+            self._help_docs_window.report_problem_requested.connect(
+                lambda: self.show_report_problem(parent=self._help_docs_window))
             self._help_docs_window.show()
             return
 
@@ -1192,8 +1199,9 @@ class MainWindow(QMainWindow):
         self.toggle_banner_buttons(review=False)
         start_guided_tour(self)
 
-    def show_report_problem(self):
-        dialog = ReportProblemDialog(parent=self)
+    def show_report_problem(self, parent=None):
+        """The Report a Problem dialog (opened from the Help window's button)."""
+        dialog = ReportProblemDialog(parent=parent or self)
         dialog.exec()
 
     def _start_model_loading(self):
@@ -1227,16 +1235,13 @@ class MainWindow(QMainWindow):
         self._model_thread.start()
 
     def _on_device_chosen(self, label, reason):
-        """Show which device the models run on, and why, in the status bar."""
-        if not hasattr(self, "_device_label"):
-            self._device_label = QLabel()
-            self.statusBar().addPermanentWidget(self._device_label)
-        self._device_label.setText(f"Device: {label}")
-        self._device_label.setToolTip(f"{label}: {reason}\n"
-                                      "Change it in Settings → Processing Device.")
-        if label == "CPU" and "failed" in reason:
-            # A fallback the user should notice (CPU is several times slower).
-            self._device_label.setText(f"Device: CPU (Apple GPU failed a startup check)")
+        """Log which device the models run on, and why. The status bar no longer shows
+        it (2026-12-24); Settings -> Processing Device shows the device and the reason."""
+        logger.info(f"Processing device: {label} ({reason})")
+        dlg = getattr(self, "settings_dialog", None)
+        page = getattr(dlg, "processing_device_page", None) if dlg is not None else None
+        if page is not None and hasattr(page, "refresh_current"):
+            page.refresh_current()
 
     def _set_model_status(self, text):
         """Show load/download state in the status bar, and on the Process button when
@@ -1344,12 +1349,9 @@ class MainWindow(QMainWindow):
             "Help", "question-circle-fill.svg", "Open the user guide")
         self.banner_help_button.clicked.connect(self.show_help_docs)
 
-        self.banner_report_button = self._make_banner_button(
-            "Report a Problem", "exclamation-circle-fill.svg",
-            "Send feedback to the SharkEye team")
-        self.banner_report_button.clicked.connect(self.show_report_problem)
+        # Report a Problem is a button in the Help window (moved off the banner 2026-12-24).
 
-        # Trailing group: settings + help + report, sized to their content so it hugs
+        # Trailing group: settings + help, sized to their content so it hugs
         # the right edge without spanning the cell (a full-width sibling would repaint
         # over — and erase — the left button beneath it).
         right_group = QWidget()
@@ -1358,7 +1360,6 @@ class MainWindow(QMainWindow):
         right_row.setSpacing(8)
         right_row.addWidget(self.banner_right_button)
         right_row.addWidget(self.banner_help_button)
-        right_row.addWidget(self.banner_report_button)
 
         # All three occupy cell (0, 0). Each is content-sized and edge/center-aligned, so
         # they sit at the left edge, right edge, and true center without overlapping — the
@@ -1398,12 +1399,10 @@ class MainWindow(QMainWindow):
         self.banner_left_button.show()
         self.banner_right_button.show()
 
-        # Help and Report a Problem are reachable from every screen — they are
+        # Help (which holds Report a Problem) is reachable from every screen — it is
         # deliberately never disabled here.
         self.banner_help_button.setEnabled(True)
         self.banner_help_button.show()
-        self.banner_report_button.setEnabled(True)
-        self.banner_report_button.show()
 
         if review == True:
             # Review Window

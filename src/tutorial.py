@@ -46,13 +46,15 @@ GUIDED_DRONE = "Air 2S"
 GUIDED_ALTITUDE = "40"
 GUIDED_LOCATION = "Goleta"
 DETECTION_TABLE_TOOLTIP_MARGIN = 20
-# Visible historical_items columns (Experiment=0 and ID=2 are hidden in review).
+# Columns of the Review track list (review_page.historical_items, a ReviewTrackTree):
+# each video is a row with its sharks listed beneath it.
 DETECTION_COLUMN_TIPS: list[tuple[int, str]] = [
-    (1, "Video: the source file for the detection."),
-    (3, "Time: the timestamp in the video the detection was recorded."),
-    (4, "Confidence: the model's confidence in the detection."),
-    (5, "Length: estimated shark length."),
-    (6, "Label: the type of object the model detected. You can correct the object type before confirming if needed."),
+    (0, "Each video is a row showing how many sharks it has and how many still need review. "
+        "Its sharks are listed beneath it by ID; click the arrow to collapse or expand a video."),
+    (1, "Time: the timestamp in the video the detection was recorded."),
+    (2, "Confidence: the model's confidence in the detection."),
+    (3, "Length: estimated shark length."),
+    (4, "Label: the type of object the model detected. You can correct the object type before confirming if needed."),
 ]
 
 HIGHLIGHT_STYLE = (
@@ -1263,15 +1265,8 @@ def setup_tutorial_tooltips(window) -> None:
     )
     attach(
         window.banner_help_button,
-        "The help menu provides an in-depth walkthrough of SharkEye features.",
-        press_next=True,
-        enable_parent=False,
-        position="bottom",
-        align="right",
-    )
-    attach(
-        window.banner_report_button,
-        "Report a problem or send feedback to the SharkEye team.",
+        "Help provides an in-depth walkthrough of SharkEye features. To report a problem "
+        "or send feedback to the SharkEye team, use Report a Problem in the Help window.",
         press_next=True,
         enable_parent=False,
         position="bottom",
@@ -1341,7 +1336,7 @@ def setup_tutorial_tooltips(window) -> None:
     )
     attach(
         window.review_page.historical_items,
-        "Each row is one detection from your experiment.",
+        "Each shark row is one detection from your experiment, grouped under its video.",
         press_next=True,
         enable_parent=False,
         position="top",
@@ -1359,7 +1354,7 @@ def setup_tutorial_tooltips(window) -> None:
 def _table_column_top_rect(table, col: int) -> QRect | None:
     if col < 0 or col >= table.columnCount() or table.isColumnHidden(col):
         return None
-    header = table.horizontalHeader()
+    header = table.header() if hasattr(table, "header") else table.horizontalHeader()
     if header is None:
         return None
     x_in_viewport = header.sectionViewportPosition(col)
@@ -1451,18 +1446,17 @@ class GuidedTour(QObject):
     _STEP_REVIEW_PAST = 0
     _STEP_SETTINGS = 1
     _STEP_HELP = 2
-    _STEP_REPORT = 3
-    _STEP_SELECT_VIDEOS = 4
-    _STEP_DRONE = 5
-    _STEP_FLIGHT = 6
-    _STEP_PROCESS = 7
-    _STEP_PROCESSING = 8
-    _STEP_FRAME = 9
-    _STEP_MASK_ON = 10
-    _STEP_EDIT_FRAME = 11
-    _STEP_MASK_OFF = 12
-    _STEP_GEAR = 13
-    _STEP_DETECTION_COL_BASE = 14
+    _STEP_SELECT_VIDEOS = 3
+    _STEP_DRONE = 4
+    _STEP_FLIGHT = 5
+    _STEP_PROCESS = 6
+    _STEP_PROCESSING = 7
+    _STEP_FRAME = 8
+    _STEP_MASK_ON = 9
+    _STEP_EDIT_FRAME = 10
+    _STEP_MASK_OFF = 11
+    _STEP_GEAR = 12
+    _STEP_DETECTION_COL_BASE = 13
     _STEP_CONFIRM = _STEP_DETECTION_COL_BASE + len(DETECTION_COLUMN_TIPS)
     _STEP_HOME = _STEP_CONFIRM + 1
 
@@ -1742,7 +1736,6 @@ class GuidedTour(QObject):
             self._step_review_past,
             self._step_settings,
             self._step_help,
-            self._step_report,
             self._step_select_videos,
             self._step_drone,
             self._step_flight_details,
@@ -1777,9 +1770,6 @@ class GuidedTour(QObject):
 
     def _step_help(self) -> None:
         self._show_tooltip(self.window.banner_help_button)
-
-    def _step_report(self) -> None:
-        self._show_tooltip(self.window.banner_report_button)
 
     def _step_select_videos(self) -> None:
         target = self.window.home_page.select_videos_button
@@ -1937,7 +1927,7 @@ class GuidedTour(QObject):
         if self._step_index != expected_step:
             return
         table = self.window.review_page.historical_items
-        if table.rowCount() == 0:
+        if table.track_count() == 0:
             QTimer.singleShot(
                 100,
                 lambda: self._show_detection_column_tooltip(

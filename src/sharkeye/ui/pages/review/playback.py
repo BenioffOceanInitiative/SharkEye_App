@@ -15,8 +15,8 @@ from theme import colored_svg_icon, theme_icon_color
 
 from sharkeye.config import DEFAULT_PLAYBACK_SPEED, PLAYBACK_SPEEDS
 from sharkeye.settings import Key
-from sharkeye.storage.experiment import format_experiment_date
 from sharkeye.ui.pages.common import experiment_store, get_annotation_settings
+from sharkeye.ui.pages.review.tree import COL_LENGTH
 
 logger = get_logger("sharkeye.app")
 
@@ -100,20 +100,20 @@ class PlaybackMixin:
         self.frame_slider.setValue(new_val)  # triggers _on_slider_moved -> player.seek
 
     def _select_adjacent_detection(self, delta):
-        """Select the previous/next row in the detection list, which loads that clip via
-        the existing itemSelectionChanged wiring."""
-        table = getattr(self, "historical_items", None)
-        if table is None:
+        """Select the previous/next shark (across videos, in display order), which loads
+        that clip via the list's track_changed signal."""
+        tree = getattr(self, "historical_items", None)
+        if tree is None:
             return
-        count = table.rowCount()
-        if count == 0:
+        tracks = tree.track_items()
+        if not tracks:
             return
-        cur = table.currentRow()
+        cur = tree.track_index(tree.current_track())
         if cur < 0:
             cur = 0
-        new = min(max(0, cur + delta), count - 1)
-        if new != cur:
-            table.selectRow(new)
+        new = min(max(0, cur + delta), len(tracks) - 1)
+        if new != cur or tree.current_track() is None:
+            tree.select_track(tracks[new])
 
     def setup_playback_controls(self, layout):
         """Play/pause, speed and scrub controls for the detection clip.
@@ -438,14 +438,12 @@ class PlaybackMixin:
 
     def _current_frame_image_path(self):
         """Resolve the original frame image path for the currently selected track."""
-        row = self.historical_items.currentRow()
-        if row < 0:
+        info = self._selected_track_info()
+        if not info:
             return None
-        experiment = format_experiment_date(
-            self.historical_items.item(row, 0).text(), to_human=False
-        )
-        video_basename = self.historical_items.item(row, 1).text()
-        track_id = self.historical_items.item(row, 2).text()
+        experiment = info['experiment']
+        video_basename = info['video_basename']
+        track_id = info['track_id']
         frame_path = (
             experiment_store().subdir(experiment, "frames")
             / f"{video_basename}_{track_id}.jpg"
@@ -458,14 +456,10 @@ class PlaybackMixin:
         altitude). Returns (drone_or_None, altitude_or_None); legacy CSVs without the columns,
         or a non-historical context, return (None, None) so the caller falls back."""
         try:
-            row = self.historical_items.currentRow()
-            if row < 0:
+            info = self._selected_track_info()
+            if not info:
                 return (None, None)
-            item = self.historical_items.item(row, 0)
-            meta = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-            if not meta:
-                return (None, None)
-            experiment, _video_name, csv_name, track_id = meta
+            experiment, csv_name, track_id = info['experiment'], info['csv_name'], info['track_id']
             return experiment_store().track_drone_altitude(experiment, csv_name, track_id)
         except Exception:
             return (None, None)
@@ -556,25 +550,19 @@ class PlaybackMixin:
             self.close_frame_editor()
             return
 
-        row = self.historical_items.currentRow()
-        if row < 0:
+        track = self.historical_items.current_track()
+        info = self.historical_items.track_info(track) if track is not None else None
+        if not info:
             self.close_frame_editor()
             return
 
-        meta = self.historical_items.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        if not meta:
-            self.close_frame_editor()
-            return
-
-        experiment, _video_name, csv_name, track_id = meta
+        experiment, csv_name, track_id = info['experiment'], info['csv_name'], info['track_id']
         try:
             experiment_store().set_manual_length(experiment, csv_name, track_id,
                                                  length_px, length_ft)
 
             if length_ft is not None:
-                length_item = self.historical_items.item(row, 5)
-                if length_item is not None:
-                    length_item.setText(f"{float(length_ft):.1f}ft")
+                track.setText(COL_LENGTH, f"{float(length_ft):.1f}ft")
                 QMessageBox.information(
                     self.win,
                     "Length Saved",
@@ -611,21 +599,22 @@ class PlaybackMixin:
         if self.frame_player.timer.isActive():
             self.frame_player.timer.stop()
 
-        selected = self.historical_items.selectedItems()
-        if not selected and self.historical_items.rowCount() == 0:
+        tree = self.historical_items
+        tracks = tree.track_items()
+        if not tracks:
             self.show_no_detections_message()
             return
-        if not selected:
-            row = self.current_detection_index
-        else:
-            # Get the selected row index
-            row = self.historical_items.currentRow()
-        if row < 0:
-            return
-
-        experiment = format_experiment_date(self.historical_items.item(row, 0).text(), to_human=False)  # first column
-        video_basename = self.historical_items.item(row, 1).text()  # second column
-        track_id = self.historical_items.item(row, 2).text()  # third column
+        track = tree.current_track()
+        if track is None:
+            # Nothing selected (e.g. a collapsed video row): the last shown shark.
+            index = self.current_detection_index
+            if not 0 <= index < len(tracks):
+                return
+            track = tracks[index]
+        info = tree.track_info(track)
+        experiment = info['experiment']
+        video_basename = info['video_basename']
+        track_id = str(info['track_id'])
         store = experiment_store()
         gif_dir = store.subdir(experiment, "tracking_gifs")
         
