@@ -1235,9 +1235,8 @@ class MainWindow(QMainWindow):
         self._model_thread.start()
 
     def _on_device_chosen(self, label, reason):
-        """Log which device the models run on, and why. The status bar no longer shows
-        it (2026-12-24); Settings -> Processing Device shows the device and the reason."""
-        logger.info(f"Processing device: {label} ({reason})")
+        """Refresh Settings -> Processing Device, which shows the device and the reason.
+        The choice itself is logged once, by utility.get_device_choice (sharkeye.device)."""
         dlg = getattr(self, "settings_dialog", None)
         page = getattr(dlg, "processing_device_page", None) if dlg is not None else None
         if page is not None and hasattr(page, "refresh_current"):
