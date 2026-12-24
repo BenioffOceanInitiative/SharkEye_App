@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QFormLayout, QHeaderView, QCheckBox, QColorDialog,
                              QSlider, QSplitter)
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QByteArray, QRunnable,
-                          QThreadPool, qInstallMessageHandler, QUrl)
+                          QThreadPool, QUrl)
 from PyQt6.QtGui import (QImage, QPixmap, QColor, QIcon, QDoubleValidator, QPainter, QPalette,
                          QDesktopServices, QShortcut, QKeySequence)
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -206,10 +206,12 @@ def warn_on_libav_collision():
     """Best-effort: warn once if OpenCV and PyAV bundle mismatched libav builds.
 
     cv2 and PyAV each ship their own ``libav*`` dylibs; when their major versions differ,
-    duplicate native symbols can cause crashes — the ``objc[...] implemented in both`` lines
-    at startup are exactly this condition. Benign in dev, a real hazard in the frozen build
-    (a native abort leaves nothing but a crash code). This records the mismatch in the log
-    instead of leaving it buried in objc noise. Idempotent; never raises.
+    duplicate native symbols can cause crashes, so this records the mismatch in the log.
+    It is not what the ``objc[...] Class AVFFrameReceiver ... implemented in both`` lines
+    at startup are: those come from both packages bundling libavdevice (OpenCV >= 4.12
+    does; 4.11 does not), appear even when the two FFmpeg versions are identical, and
+    name only FFmpeg's camera/screen-capture classes, which the app never uses (see
+    CLAUDE.md, Build maintenance). Idempotent; never raises.
     """
     global _libav_check_done
     if _libav_check_done:
@@ -1235,9 +1237,8 @@ class MainWindow(QMainWindow):
         self._model_thread.start()
 
     def _on_device_chosen(self, label, reason):
-        """Log which device the models run on, and why. The status bar no longer shows
-        it (2026-12-24); Settings -> Processing Device shows the device and the reason."""
-        logger.info(f"Processing device: {label} ({reason})")
+        """Refresh Settings -> Processing Device, which shows the device and the reason.
+        The choice itself is logged once, by utility.get_device_choice (sharkeye.device)."""
         dlg = getattr(self, "settings_dialog", None)
         page = getattr(dlg, "processing_device_page", None) if dlg is not None else None
         if page is not None and hasattr(page, "refresh_current"):
@@ -1723,25 +1724,9 @@ def run_smoke_test(report_path=''):
     # Hard exit: skip Qt/torch teardown, which is not what this checks.
     os._exit(code)
 
-def _install_qt_message_filter():
-    """Route Qt's own log messages through Python, dropping one known-benign
-    warning that clutters startup logs on macOS.
-
-    During UI construction Qt emits 'QImage::QImage(), XPM is not supported'
-    (from a bundled icon / the third-party SwitchControl widget). It has no
-    functional effect -- the widgets still render -- so we suppress just that
-    line and forward every other Qt message to stderr unchanged.
-    """
-    def handler(msg_type, context, message):
-        if "XPM is not supported" in message:
-            return
-        print(message, file=sys.stderr)
-    qInstallMessageHandler(handler)
-
 
 if __name__ == '__main__':
     install_crash_handlers()
-    _install_qt_message_filter()
     args = parse_args()
     if args.smoke_test is not None:
         run_smoke_test(args.smoke_test)
