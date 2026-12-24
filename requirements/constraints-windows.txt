@@ -1,3 +1,5 @@
 # Windows. torch / torchvision come from the PyTorch CPU index (lock.sh), or the cu118
-# index for the optional NVIDIA build. No other deliberate pins yet: the lock records
-# what the unpinned workflow resolved on the day it was generated.
+# index for the optional NVIDIA build.
+# OpenCV: the 5.0.x every platform ships (D1, 2026-12-24), so a video gives the same
+# shark_frames/ JPEGs on every OS (5.0 vs 5.1 changes them by up to 14 grey levels).
+opencv-python-headless>=5.0,<5.1

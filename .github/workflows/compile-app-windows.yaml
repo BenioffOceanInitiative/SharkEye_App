@@ -65,14 +65,14 @@ jobs:
           set -euxo pipefail
           # Every package at the version in the lock (requirements/lock.sh): the same set
           # for both variants except torch/torchvision, which come from the PyTorch index
-          # (+cpu, or +cu118 for the NVIDIA build). opencv-python-headless replaces
-          # ultralytics' opencv-python. unsafe-best-match: the lock names both PyPI and
+          # (+cpu, or +cu118 for the NVIDIA build). opencv-python-headless 5.0.x (as on macOS
+          # Silicon) replaces ultralytics' opencv-python. unsafe-best-match: the lock names both PyPI and
           # the PyTorch index, and the PyTorch index mirrors some PyPI packages.
           uv pip sync --python python --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
 
       - name: Verify PyTorch wheel matches the variant
         run: |
-          python -c "import os, torch, cv2; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c, 'cv2', cv2.__version__); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'"
+          python -c "import os, torch, cv2; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c, 'cv2', cv2.__version__); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'; assert cv2.__version__.startswith('5.0.'), f'Expected OpenCV 5.0.x (same as macOS Silicon), got {cv2.__version__}'"
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
