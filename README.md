@@ -1,7 +1,7 @@
 # Setup
-SharkEye runs on Python 3.11 with the exact package versions the release build of your
+SharkEye runs on Python 3.12 with the exact package versions the release build of your
 platform uses (`requirements/lock-<platform>.txt`). With [uv](https://docs.astral.sh/uv/)
-installed, one command creates the `ocean` virtual environment (uv fetches Python 3.11
+installed, one command creates the `ocean` virtual environment (uv fetches Python 3.12
 if needed, whatever Python your system has):
 
 macOS
@@ -12,12 +12,12 @@ source ocean/bin/activate
 
 Windows (PowerShell; `cu118` instead of `cpu` for an NVIDIA GPU)
 ```
-uv venv --python 3.11 ocean
+uv venv --python 3.12 ocean
 uv pip sync --python ocean\Scripts\python.exe --index-strategy unsafe-best-match requirements\lock-windows-cpu.txt
 ocean\Scripts\activate
 ```
 
-Without uv: `python3.11 -m venv ocean`, activate it, then
+Without uv: `python3.12 -m venv ocean`, activate it, then
 `pip install --no-deps -r requirements/lock-macos-arm64.txt` (or your platform's lock; `--no-deps` keeps pip from adding the desktop opencv-python that ultralytics asks for; Windows
 locks need `--extra-index-url https://download.pytorch.org/whl/cpu`).
 
