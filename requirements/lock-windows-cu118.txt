@@ -176,21 +176,24 @@ pycparser==3.12
     # via
     #   -c lock.sh:others.txt
     #   cffi
-pyinstaller==6.22.3
+pyinstaller==6.21.0
     # via
     #   -c lock.sh:others.txt
+    #   -c requirements/constraints-windows.txt
     #   -r requirements/tools.txt
 pyinstaller-hooks-contrib==2026.11
     # via
     #   -c lock.sh:others.txt
     #   pyinstaller
-pyqt6==6.12.2
+pyqt6==6.7.1
     # via
     #   -c lock.sh:others.txt
+    #   -c requirements/constraints-windows.txt
     #   -r requirements.txt
-pyqt6-qt6==6.12.1
+pyqt6-qt6==6.7.3
     # via
     #   -c lock.sh:others.txt
+    #   -c requirements/constraints-windows.txt
     #   pyqt6
 pyqt6-sip==13.13.2
     # via
@@ -219,9 +222,10 @@ segment-anything==1.0
     # via
     #   -c lock.sh:others.txt
     #   -r requirements.txt
-setuptools==84.2.1
+setuptools==83.0.0
     # via
     #   -c lock.sh:others.txt
+    #   -c requirements/constraints-windows.txt
     #   -r requirements/tools.txt
     #   pyinstaller
 sympy==1.14.0
