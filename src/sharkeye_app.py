@@ -1046,7 +1046,12 @@ class MainWindow(QMainWindow):
         settings_dialog = SettingsDialog(self.settings_obj, self)
         settings_dialog.settings_updated.connect(self.home_page.update_available_drones)
         settings_dialog.detection_labels_page.labels_updated.connect(self.review_page.refresh_label_combos)
-        settings_dialog.exec()
+        # Kept while open so a device chosen meanwhile refreshes the Processing Device page.
+        self.settings_dialog = settings_dialog
+        try:
+            settings_dialog.exec()
+        finally:
+            self.settings_dialog = None
         # Pick up a default-speed change made in Playback Settings without needing a restart.
         if hasattr(self.review_page, "speed_cycle_button"):
             self.review_page.frame_player.set_speed(self.review_page.playback_speed)
@@ -1227,16 +1232,13 @@ class MainWindow(QMainWindow):
         self._model_thread.start()
 
     def _on_device_chosen(self, label, reason):
-        """Show which device the models run on, and why, in the status bar."""
-        if not hasattr(self, "_device_label"):
-            self._device_label = QLabel()
-            self.statusBar().addPermanentWidget(self._device_label)
-        self._device_label.setText(f"Device: {label}")
-        self._device_label.setToolTip(f"{label}: {reason}\n"
-                                      "Change it in Settings → Processing Device.")
-        if label == "CPU" and "failed" in reason:
-            # A fallback the user should notice (CPU is several times slower).
-            self._device_label.setText(f"Device: CPU (Apple GPU failed a startup check)")
+        """Log which device the models run on, and why. The status bar no longer shows
+        it (2026-12-24); Settings -> Processing Device shows the device and the reason."""
+        logger.info(f"Processing device: {label} ({reason})")
+        dlg = getattr(self, "settings_dialog", None)
+        page = getattr(dlg, "processing_device_page", None) if dlg is not None else None
+        if page is not None and hasattr(page, "refresh_current"):
+            page.refresh_current()
 
     def _set_model_status(self, text):
         """Show load/download state in the status bar, and on the Process button when
