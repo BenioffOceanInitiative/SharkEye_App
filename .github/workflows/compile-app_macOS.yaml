@@ -69,7 +69,7 @@ jobs:
           # requirements.txt + requirements/constraints-macos-x86_64.txt): torch 2.2.2 (the
           # last Intel macOS wheel) with numpy 1.26.4, opencv-python-headless < 4.12,
           # PyInstaller 6.21 + setuptools 83, PyQt6 < 6.8.
-          uv pip sync --python python requirements/lock-macos-x86_64.txt
+          uv pip sync --system requirements/lock-macos-x86_64.txt
           # Fail early if PyTorch cannot use NumPy.
           uv pip check --python python
           python -c "import sys, numpy, cv2, torch; print('Python:', sys.executable); print('NumPy:', numpy.__version__); print('OpenCV:', cv2.__version__); print('PyTorch:', torch.__version__); print('Tensor:', torch.from_numpy(numpy.array([1, 2, 3])))"
