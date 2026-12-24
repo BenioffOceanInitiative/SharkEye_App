@@ -69,7 +69,7 @@ jobs:
           # torchvision 0.29.2 as a matched pair, opencv-python-headless < 5.1 instead of
           # ultralytics' opencv-python, PyInstaller 6.21 + setuptools 83 (verified to
           # boot), PyQt6 < 6.8. To change a version, edit the inputs and rerun lock.sh.
-          uv pip sync --python python requirements/lock-macos-arm64.txt
+          uv pip sync --system requirements/lock-macos-arm64.txt
           python -c "import torch, torchvision, cv2; print('torch', torch.__version__, 'torchvision', torchvision.__version__, 'cv2', cv2.__version__); assert torch.__version__.startswith('2.14.1') and torchvision.__version__.startswith('0.29.2'), 'torch/torchvision pin was overridden'"
 
       - name: Check the minimum macOS of bundled native libraries

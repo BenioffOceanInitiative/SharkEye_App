@@ -68,7 +68,7 @@ jobs:
           # (+cpu, or +cu118 for the NVIDIA build). opencv-python-headless replaces
           # ultralytics' opencv-python. unsafe-best-match: the lock names both PyPI and
           # the PyTorch index, and the PyTorch index mirrors some PyPI packages.
-          uv pip sync --python python --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
+          uv pip sync --system --index-strategy unsafe-best-match "requirements/lock-windows-$TORCH_VARIANT.txt"
 
       - name: Verify PyTorch wheel matches the variant
         run: |
