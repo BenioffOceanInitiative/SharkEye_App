@@ -19,6 +19,7 @@ from sharkeye.storage.experiment import (LABEL_MISSING_COLUMNS, LABEL_MISSING_CS
 from sharkeye.ui.pages.common import experiment_store
 from sharkeye.ui.upload import start_background_upload
 from sharkeye.ui.widgets import TrackingComboBox
+from sharkeye.ui.pages.review import tree as tcol
 
 logger = get_logger("sharkeye.app")
 
@@ -37,17 +38,39 @@ class ReviewTableMixin:
             combo.setCurrentIndex(0)
 
     def refresh_label_combos(self):
-        for table in (self.detection_list, self.historical_items):
-            if table is None:
+        combos = []
+        if self.detection_list is not None:
+            combos += [self.detection_list.cellWidget(r, 6)
+                       for r in range(self.detection_list.rowCount())]
+        if self.historical_items is not None:
+            combos += [self.historical_items.itemWidget(t, tcol.COL_LABEL)
+                       for t in self.historical_items.track_items()]
+        for combo in combos:
+            if combo is None:
                 continue
-            for row in range(table.rowCount()):
-                combo = table.cellWidget(row, 6)
-                if combo is None:
-                    continue
-                current = combo.currentText()
-                combo.blockSignals(True)
-                self.populate_label_combo(combo, current)
-                combo.blockSignals(False)
+            current = combo.currentText()
+            combo.blockSignals(True)
+            self.populate_label_combo(combo, current)
+            combo.blockSignals(False)
+
+    # --- the grouped track list (historical_items, a ReviewTrackTree) ----------------
+
+    def _selected_track_info(self):
+        """Info dict of the selected shark row (experiment, video_path, video_basename,
+        csv_name, track_id, review_status, confidence), or None."""
+        track = self.historical_items.current_track()
+        return self.historical_items.track_info(track) if track is not None else None
+
+    def _on_track_changed(self, track):
+        """A shark row was selected: play it, point the label combo at it."""
+        self.current_detection_index = max(0, self.historical_items.track_index(track))
+        self.show_historical_gif()
+        self.set_current_label_combo()
+
+    def _refresh_video_summaries(self):
+        pending = set(self.historical_label_changes)
+        for video in self.historical_items.video_items():
+            self.historical_items.refresh_video_summary(video, pending)
 
     def show_detection(self, index): # Not in Use
         if 0 <= index < len(self.sorted_tracks):
@@ -150,35 +173,30 @@ class ReviewTableMixin:
             logger.info(f"Label updated for track {key} to {new_label}")
     
     def mark_for_deletion(self):
-        # Resolve the row from the clicked trash button itself. Clicking a cell
-        # widget does not move the table selection, so currentRow() could name a
+        # Resolve the track from the clicked trash button itself. Clicking a cell
+        # widget does not move the selection, so the current row could name a
         # different track than the one the user clicked.
+        tree = self.historical_items
         button = self.sender()
-        row = -1
+        track = None
         if isinstance(button, QPushButton):
-            for r in range(self.historical_items.rowCount()):
-                if self.historical_items.cellWidget(r, 7) is button:
-                    row = r
-                    break
-        if row < 0:
-            row = self.historical_items.currentRow()
-        if row < 0 or self.historical_items.item(row, 0) is None:
+            track = tree.track_for_widget(button, tcol.COL_DELETE)
+        if track is None:
+            track = tree.current_track()
+        if track is None:
             QMessageBox.warning(self.win, "Mark for Deletion", "No track selected.")
             return
 
-        def _cell_text(col):
-            cell = self.historical_items.item(row, col)
-            return cell.text() if cell is not None else ""
-
-        video_txt = _cell_text(1) or "unknown video"
-        track_txt = _cell_text(2)
-        time_txt = _cell_text(3)
+        info = tree.track_info(track)
+        video_txt = info.get('video_basename') or "unknown video"
+        track_txt = track.text(tcol.COL_ID)
+        time_txt = track.text(tcol.COL_TIME)
         desc = f"track {track_txt} in {video_txt}" if track_txt else video_txt
         if time_txt:
             desc += f" at {time_txt}"
 
         # Show which track will go, so a wrong click can be caught.
-        self.historical_items.selectRow(row)
+        tree.select_track(track)
         reply = QMessageBox.question(
             self.win,
             "Confirm Deletion",
@@ -187,15 +205,18 @@ class ReviewTableMixin:
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            experiment, video_name, csv_name, track_id = self.historical_items.item(row, 0).data(Qt.ItemDataRole.UserRole)
-            key = (experiment, video_name, csv_name, int(track_id))
+            key = tree.track_key(track)
             self.historical_label_changes[key] = "Delete"
 
-            # Remove the row from the QTableWidget
-            self.historical_items.removeRow(row)
-            self.historical_items.selectRow(max(0, row - 1))
+            # Remove the row (and its video row when it was the video's last shark).
+            neighbour = tree.remove_track(track)
+            self._refresh_video_summaries()
             self._update_unreviewed_count()
-            self.show_historical_gif()
+            if neighbour is not None:
+                tree.select_track(neighbour, notify=False)
+                self._on_track_changed(neighbour)
+            else:
+                self.show_historical_gif()
 
     def delete_track(self, experiment, csv_name, track_id):
         """
@@ -263,42 +284,28 @@ class ReviewTableMixin:
             #     #     QTableWidgetSelectionRange(0, row, self.detection_list.columnCount(), row))
             #         # self.detection_list.visualItemRect(self.detection_list.item(row, 0)), False
 
-    def update_label(self, combo, row):
-        # Rows shift after a track is deleted, so the index captured when the
-        # combo was built can be stale: resolve the row from the combo itself.
-        for r in range(self.historical_items.rowCount()):
-            if self.historical_items.cellWidget(r, 6) is combo:
-                row = r
-                break
-        if row < 0 or row >= self.historical_items.rowCount() or self.historical_items.item(row, 0) is None:
+    def update_label(self, combo, row=-1):
+        # Resolve the track from the combo itself (rows move after a delete or re-sort).
+        # ``row`` is unused; kept for callers of the old table API.
+        track = self.historical_items.track_for_widget(combo, tcol.COL_LABEL)
+        if track is None:
             return
-        experiment, video_name, csv_name, track_id = self.historical_items.item(row, 0).data(Qt.ItemDataRole.UserRole)
-        key = (experiment, video_name, csv_name, int(track_id))
+        key = self.historical_items.track_key(track)
         new_label = combo.currentText()
         self.historical_label_changes[key] = new_label
-
-        if self.historical_label_changes[key] is None:
-            pass
         if self.historical_label_changes[key] == combo.previous_text:
             del self.historical_label_changes[key]
+        self._refresh_video_summaries()
         self._update_unreviewed_count()
 
-        
-        # if not self.sorted_tracks:
-        #     print("Error: No sorted tracks available. Cannot update label.")
-        #     return
-
-        # Refresh the preview for the newly-labeled selection. The visible historical
-        # table already reflects the change (the user edited its combo directly), so
-        # we only refresh the GIF/MP4 preview here. We deliberately do NOT rebuild the
-        # hidden detection_list from sorted_tracks — that was pointless (the table is
-        # hidden), noisy, and dropped to "0 tracks" when viewing history without a
-        # fresh inference. Guarded so a relabel can never take down the app.
+        # Refresh the preview for the newly-labeled selection. The visible list already
+        # reflects the change (the user edited its combo directly), so only the clip
+        # preview is refreshed. Guarded so a relabel can never take down the app.
         try:
             self.show_historical_gif()
         except Exception as e:
             logger.error(f"Error refreshing preview after label change: {e}")
-        
+
     def sort_tracks(self):
         # Flatten all tracks from all videos into a single list
         all_tracks = []
@@ -327,7 +334,7 @@ class ReviewTableMixin:
 
     def _apply_review_ui_state(self):
         confirming = self.confirming_detections
-        has_items = self.historical_items.rowCount() > 0
+        has_items = self.historical_items.track_count() > 0
 
         self.confirm_detections_button.setVisible(confirming)
         self.edit_tracks_button.setVisible(not confirming)
@@ -340,9 +347,9 @@ class ReviewTableMixin:
             self.edit_tracks_button.setText("Cancel Changes" if self.edit_mode else "Edit Tracks")
             self.save_changes_button.setEnabled(self.edit_mode and has_items)
 
-        for r in range(self.historical_items.rowCount()):
-            label_combo = self.historical_items.cellWidget(r, 6)
-            delete_button = self.historical_items.cellWidget(r, 7)
+        for track in self.historical_items.track_items():
+            label_combo = self.historical_items.itemWidget(track, tcol.COL_LABEL)
+            delete_button = self.historical_items.itemWidget(track, tcol.COL_DELETE)
             if label_combo:
                 label_combo.setEnabled(self.edit_mode or confirming)
             if delete_button:
@@ -437,42 +444,35 @@ class ReviewTableMixin:
         current_list.show()
         QTimer.singleShot(0, self._initial_review_split)
 
-        if current_list.rowCount() > 0:
-            current_list.setCurrentCell(0, 0)
-            if not show_historical:
-                self.toggle_review_buttons(enable=True)
-                self.show_detection(self.current_detection_index)
-                self.review_dropdown.hide()
-            else:
+        if show_historical:
+            if self.historical_items.track_count() > 0:
+                self.historical_items.select_first_track(notify=False)
                 self.toggle_review_buttons(enable=True)
                 self.update_detection_list()
                 self.toggle_dropdown_display()
+            else:
+                self.toggle_review_buttons(enable=False)
+                self.show_no_detections_message()
+        elif self.detection_list.rowCount() > 0:
+            self.detection_list.setCurrentCell(0, 0)
+            self.toggle_review_buttons(enable=True)
+            self.show_detection(self.current_detection_index)
+            self.review_dropdown.hide()
         else:
             self.toggle_review_buttons(enable=False)
             self.show_no_detections_message()
 
     def set_current_label_combo(self):
-        """
-        Set self.label_combo to the QComboBox found in the currently selected row.
-        Works for both historical (historical_items) and current detections (detection_list).
-        """
-        table = self.historical_items # if getattr(self, "reviewing_history", False) else self.detection_list
-        if table is None:
+        """Point self.label_combo at the selected shark row's label dropdown."""
+        track = self.historical_items.current_track()
+        if track is None:
             return
+        combo = self.historical_items.itemWidget(track, tcol.COL_LABEL)
+        if combo is not None:
+            self.label_combo = combo
 
-        row = table.currentRow()
-        if row < 0:
-            return
-
-        combo = table.cellWidget(row, 6)
-        if combo is None:
-            return
-
-        # Assign and preserve previous text for change detection
-        self.label_combo = combo # 
-
-    # Role on a row's column-0 item holding the track's saved review_status.
-    REVIEW_STATUS_ROLE = Qt.ItemDataRole.UserRole + 1
+    # Role on a shark row's column-0 item holding the track's saved review_status.
+    REVIEW_STATUS_ROLE = tcol.STATUS_ROLE
 
     def _review_order(self):
         order = getattr(self, "review_order_combo", None)
@@ -493,39 +493,27 @@ class ReviewTableMixin:
         label = getattr(self, "unreviewed_count_label", None)
         if label is None:
             return
-        total = self.historical_items.rowCount()
-        unreviewed = 0
-        for r in range(total):
-            item = self.historical_items.item(r, 0)
-            if item is None:
-                continue
-            status = rs.normalize_review_status(item.data(self.REVIEW_STATUS_ROLE))
-            key_data = item.data(Qt.ItemDataRole.UserRole)
-            pending = False
-            if key_data:
-                experiment, video_name, csv_name, track_id = key_data
-                pending = (experiment, video_name, csv_name, int(track_id)) in self.historical_label_changes
-            if status == rs.STATUS_UNREVIEWED and not pending:
-                unreviewed += 1
+        tree = self.historical_items
+        tracks = tree.track_items()
+        total = len(tracks)
+        unreviewed = sum(
+            1 for t in tracks
+            if rs.normalize_review_status(t.data(0, tcol.STATUS_ROLE)) == rs.STATUS_UNREVIEWED
+            and tree.track_key(t) not in self.historical_label_changes)
         if total == 0:
             label.setText("")
         elif unreviewed == 0:
             label.setText(f"All {total} tracks reviewed")
         else:
             label.setText(f"{unreviewed} of {total} tracks unreviewed")
-        
+
     def show_confidence_warning(self):
-        # if self.reviewing_history:
-        row = self.historical_items.currentRow()
-        # When an experiment has no detections the table is empty, currentRow()
-        # is -1 and item(-1, 4) is None -> guard so we don't crash building the
-        # historical list (previously: "'NoneType' object has no attribute 'text'").
-        conf_item = self.historical_items.item(row, 4) if row >= 0 else None
-        if conf_item is None:
+        info = self._selected_track_info()
+        if not info:
             self.low_confidence_warning.setVisible(False)
             return
         try:
-            conf = float(conf_item.text())
+            conf = float(info.get('confidence'))
         except (TypeError, ValueError):
             self.low_confidence_warning.setVisible(False)
             return

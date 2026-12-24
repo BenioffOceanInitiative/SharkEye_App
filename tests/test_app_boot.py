@@ -1,8 +1,8 @@
 """Offscreen boot test: build the real MainWindow and visit every screen.
 
 Home (queue a video) -> Settings (every page) -> History (Review Previous
-Experiments, on a seeded experiment) -> Review (a track selected, frame shown) ->
-Home. Catches a page that no longer builds, a renamed attribute a slot depends on,
+Experiments, on a seeded experiment) -> Review (grouped list, a track selected) ->
+Help (Report a Problem) -> Home. Catches a page that no longer builds, a renamed attribute a slot depends on,
 or an exception in a navigation slot.
 
 Runs offscreen with isolated QSettings and a temp results folder (tests/qt_isolation.py).
@@ -150,11 +150,39 @@ class AppBootTest(unittest.TestCase):
         self.assertTrue(w.reviewing_history)
         self.assertGreaterEqual(w.review_dropdown.count(), 1)
         self.assertEqual(w.review_dropdown.currentData(), EXPERIMENT)
-        self.assertEqual(w.historical_items.rowCount(), 1)
-        # Select the track: shows its frame/clip and label in the Review panel.
-        w.historical_items.selectRow(0)
+        # Grouped list: one video row with its one shark beneath it.
+        tree = w.historical_items
+        self.assertEqual(tree.topLevelItemCount(), 1)
+        self.assertEqual(tree.track_count(), 1)
+        video = tree.topLevelItem(0)
+        self.assertTrue(video.text(0).startswith("example_footage.mp4"))
+        self.assertTrue(video.isExpanded())
+        # Select the video row: selects its first shark, which shows its clip and label.
+        tree.setCurrentItem(video)
         self.pump(20)
-        self.assertEqual(w.historical_items.currentRow(), 0)
+        self.assertIs(tree.current_track(), video.child(0))
+        self.assertEqual(w.review_page.current_detection_index, 0)
+
+    def test_3b_shell_chrome(self):
+        """2026-12-24: no Device label in the status bar, Report a Problem in Help."""
+        from PyQt6.QtWidgets import QLabel
+        w = self.window
+        w._on_device_chosen("CPU", "test")
+        self.pump()
+        texts = [lbl.text() for lbl in w.statusBar().findChildren(QLabel)]
+        self.assertFalse([t for t in texts if t.startswith("Device:")], texts)
+        self.assertFalse([b for b in w.banner.findChildren(type(w.banner_help_button))
+                          if "Report" in b.text()])
+        opened = []
+        with mock.patch.object(self.app_mod.ReportProblemDialog, "exec",
+                               lambda dlg: opened.append(dlg.parent()) or 0):
+            w.show_help_docs()
+            self.pump()
+            help_window = w._help_docs_window
+            help_window.report_problem_button.click()
+            self.pump()
+            help_window.close()
+        self.assertEqual(opened, [help_window])
 
     def test_4_back_home(self):
         w = self.window

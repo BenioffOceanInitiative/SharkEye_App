@@ -23,6 +23,7 @@ from sharkeye.ui.widgets import SwitchControl, TrackingComboBox
 from sharkeye.ui.pages.review.history import HistoryMixin
 from sharkeye.ui.pages.review.playback import PlaybackMixin
 from sharkeye.ui.pages.review.table import ReviewTableMixin
+from sharkeye.ui.pages.review.tree import ReviewTrackTree
 
 
 class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
@@ -40,6 +41,7 @@ class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
         self.edit_mode = False
         self.historical_label_changes = {}  # key: (experiment, video_name, csv_name, track_id) -> new_label
         self.experiments = []
+        self._collapsed_videos = set()  # (experiment, video path) the reviewer collapsed
         self.gif_active = False
         self.mask_active = False
         self.low_confidence_threshold = .65
@@ -184,8 +186,9 @@ class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
         self.review_order_combo.addItem("Lowest confidence first", rs.ORDER_LOW_CONFIDENCE_FIRST)
         self.review_order_combo.addItem("Original order", rs.ORDER_ORIGINAL)
         self.review_order_combo.setToolTip(
-            "Lowest confidence first puts the tracks the model is least sure about at the top.\n"
-            "Original order lists tracks by video, as they were saved."
+            "Sharks are listed under their video; this orders the sharks within each video.\n"
+            "Lowest confidence first puts the sharks the model is least sure about at the top.\n"
+            "Original order lists them by track ID."
         )
         saved_order = self.win.settings_obj.review_order
         order_index = self.review_order_combo.findData(saved_order)
@@ -201,19 +204,20 @@ class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
         review_queue_row.addWidget(self.unreviewed_count_label)
         review_bottom_layout.insertLayout(0, review_queue_row)
 
-        # Historical items list (initially hidden)
-        self.historical_items = QTableWidget()
-        self.historical_items.setColumnCount(len(labels))
+        # The track list (initially hidden): sharks grouped under their video.
+        self.historical_items = ReviewTrackTree()
         self.historical_items.hide()
-        self.historical_items.itemSelectionChanged.connect(self.show_historical_gif)
-        self.historical_items.itemSelectionChanged.connect(self.set_current_label_combo)
-        self.historical_items.itemSelectionChanged.connect(lambda: setattr(self, 'current_detection_index', self.historical_items.currentRow()))
-        self.historical_items.setHorizontalHeaderLabels(labels)
+        self.historical_items.track_changed.connect(self._on_track_changed)
+        self.historical_items.itemCollapsed.connect(self._on_video_collapsed)
+        self.historical_items.itemExpanded.connect(self._on_video_expanded)
         review_bottom_layout.addWidget(self.historical_items, 1)
         # At least the header plus ~3 rows stay visible however the splitter is dragged.
-        for table in (self.detection_list, self.historical_items):
-            table.setMinimumHeight(table.horizontalHeader().sizeHint().height()
-                                   + 3 * table.verticalHeader().defaultSectionSize() + 4)
+        self.detection_list.setMinimumHeight(
+            self.detection_list.horizontalHeader().sizeHint().height()
+            + 3 * self.detection_list.verticalHeader().defaultSectionSize() + 4)
+        self.historical_items.setMinimumHeight(
+            self.historical_items.header().sizeHint().height()
+            + 3 * self.detection_list.verticalHeader().defaultSectionSize() + 4)
 
         # Export/Upload buttons
         button_layout = QHBoxLayout()
