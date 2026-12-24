@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QFormLayout, QHeaderView, QCheckBox, QColorDialog,
                              QSlider, QSplitter)
 from PyQt6.QtCore import (Qt, QThread, pyqtSignal, QTimer, QDateTime, QObject, QByteArray, QRunnable,
-                          QThreadPool, qInstallMessageHandler, QUrl)
+                          QThreadPool, QUrl)
 from PyQt6.QtGui import (QImage, QPixmap, QColor, QIcon, QDoubleValidator, QPainter, QPalette,
                          QDesktopServices, QShortcut, QKeySequence)
 from PyQt6.QtSvgWidgets import QSvgWidget
@@ -1722,25 +1722,9 @@ def run_smoke_test(report_path=''):
     # Hard exit: skip Qt/torch teardown, which is not what this checks.
     os._exit(code)
 
-def _install_qt_message_filter():
-    """Route Qt's own log messages through Python, dropping one known-benign
-    warning that clutters startup logs on macOS.
-
-    During UI construction Qt emits 'QImage::QImage(), XPM is not supported'
-    (from a bundled icon / the third-party SwitchControl widget). It has no
-    functional effect -- the widgets still render -- so we suppress just that
-    line and forward every other Qt message to stderr unchanged.
-    """
-    def handler(msg_type, context, message):
-        if "XPM is not supported" in message:
-            return
-        print(message, file=sys.stderr)
-    qInstallMessageHandler(handler)
-
 
 if __name__ == '__main__':
     install_crash_handlers()
-    _install_qt_message_filter()
     args = parse_args()
     if args.smoke_test is not None:
         run_smoke_test(args.smoke_test)

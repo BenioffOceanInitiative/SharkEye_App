@@ -2,7 +2,7 @@
 ``class QComboBox(QComboBox)`` shadow is now ``TrackingComboBox``)."""
 from PyQt6.QtWidgets import QComboBox
 from PyQt6.QtCore import Qt
-from PyQt6_SwitchControl import SwitchControl
+from sharkeye.ui.switch_control import SwitchControl
 
 
 class SwitchControl(SwitchControl):

@@ -184,7 +184,7 @@ a = Analysis(
         'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets',
         'PyQt6.QtMultimedia', 'PyQt6.QtMultimediaWidgets',
         'PyQt6.Qt3DCore', 'PyQt6.QtCharts', 'PyQt6.QtDataVisualization',
-        # NOTE: QtDesigner is NOT excluded — PyQt6_SwitchControl imports it at load time.
+        # QtDesigner is no longer imported (SwitchControl is vendored in sharkeye/ui/switch_control.py).
         'PyQt6.QtTest', 'PyQt6.QtSql',
         'PyQt6.QtPositioning', 'PyQt6.QtSensors', 'PyQt6.QtSerialPort',
         'PyQt6.QtWebSockets', 'PyQt6.QtRemoteObjects',
