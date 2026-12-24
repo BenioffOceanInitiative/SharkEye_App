@@ -5,7 +5,7 @@ golden example_footage row) and one with two videos (that row + three sharks of 
 second video). Checks the grouping and the per-video counts, that the sort order
 applies within each video, that selecting a shark (or a video) plays the right clip,
 keyboard and J/K navigation across videos, delete, label edit, collapse surviving a
-re-render.
+re-render, and the "Order seen in video" option keeping the stored value "original".
 
 Same isolation and skip rules as test_app_boot (tests/qt_isolation.py).
 """
@@ -174,7 +174,7 @@ class ReviewGroupingTest(unittest.TestCase):
         self.assertEqual(self.ids(self.videos(tree)[OTHER]), [2, 3, 1])
         # Switching the order re-renders; videos keep their order, sharks re-sort.
         combo = self.page.review_order_combo
-        combo.setCurrentIndex(combo.findData(rs.ORDER_ORIGINAL))
+        combo.setCurrentIndex(combo.findData(rs.ORDER_SEEN_IN_VIDEO))
         self.pump()
         tree = self.page.historical_items
         self.assertEqual(self.ids(self.videos(tree)[OTHER]), [1, 2, 3])
@@ -183,6 +183,15 @@ class ReviewGroupingTest(unittest.TestCase):
         self.assertEqual(self.window.settings_obj.review_order, "original")
         combo.setCurrentIndex(combo.findData(rs.ORDER_LOW_CONFIDENCE_FIRST))
         self.pump()
+
+    def test_order_option_wording_and_stored_value(self):
+        import review_status as rs
+        combo = self.page.review_order_combo
+        i = combo.findData("original")
+        self.assertGreaterEqual(i, 0)
+        self.assertEqual(combo.itemText(i), "Order seen in video")
+        self.assertEqual(rs.ORDER_SEEN_IN_VIDEO, "original")
+        self.assertEqual(combo.findText("Original order"), -1)
 
     def test_select_track_plays_it(self):
         tree = self.open_experiment(TWO_VIDEOS)
@@ -296,7 +305,7 @@ class ReviewGroupingTest(unittest.TestCase):
         tree.topLevelItem(0).setExpanded(False)
         self.pump()
         combo = self.page.review_order_combo
-        combo.setCurrentIndex(combo.findData(rs.ORDER_ORIGINAL))
+        combo.setCurrentIndex(combo.findData(rs.ORDER_SEEN_IN_VIDEO))
         self.pump()
         tree = self.page.historical_items
         self.assertFalse(tree.topLevelItem(0).isExpanded())

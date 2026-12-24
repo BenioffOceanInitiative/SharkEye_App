@@ -69,6 +69,8 @@ DELETED_TRACKS_DIR = "deleted_tracks"
 # Review screen ordering.
 ORDER_LOW_CONFIDENCE_FIRST = "low_confidence_first"
 ORDER_ORIGINAL = "original"
+# Shown as "Order seen in video" (2026-12-24): the stored value is still "original".
+ORDER_SEEN_IN_VIDEO = ORDER_ORIGINAL
 REVIEW_ORDERS = (ORDER_LOW_CONFIDENCE_FIRST, ORDER_ORIGINAL)
 DEFAULT_REVIEW_ORDER = ORDER_LOW_CONFIDENCE_FIRST
 
@@ -205,7 +207,7 @@ def group_review_rows(rows, order=DEFAULT_REVIEW_ORDER, video_key="video_path",
 
     Videos keep the order they first occur in ``rows``; the chosen order applies to
     the sharks WITHIN each video: ORDER_LOW_CONFIDENCE_FIRST as in order_review_rows,
-    ORDER_ORIGINAL (or any unknown value) by track ID, which
+    ORDER_SEEN_IN_VIDEO (stored "original", or any unknown value) by track ID, which
     the tracker assigns in the order tracks first appear (ties keep the row order)."""
     groups = {}
     for row in rows:

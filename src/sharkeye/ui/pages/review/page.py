@@ -184,11 +184,12 @@ class ReviewPage(ReviewTableMixin, PlaybackMixin, HistoryMixin, QWidget):
         review_queue_row.addWidget(QLabel("Order:"))
         self.review_order_combo = TrackingComboBox()
         self.review_order_combo.addItem("Lowest confidence first", rs.ORDER_LOW_CONFIDENCE_FIRST)
-        self.review_order_combo.addItem("Original order", rs.ORDER_ORIGINAL)
+        # Stored value stays "original" (rs.ORDER_ORIGINAL), so a saved choice still maps.
+        self.review_order_combo.addItem("Order seen in video", rs.ORDER_SEEN_IN_VIDEO)
         self.review_order_combo.setToolTip(
             "Sharks are listed under their video; this orders the sharks within each video.\n"
             "Lowest confidence first puts the sharks the model is least sure about at the top.\n"
-            "Original order lists them by track ID."
+            "Order seen in video lists them in the order they first appear in the video."
         )
         saved_order = self.win.settings_obj.review_order
         order_index = self.review_order_combo.findData(saved_order)

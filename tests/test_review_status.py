@@ -114,10 +114,13 @@ class PureFormatTests(unittest.TestCase):
         low = rs.group_review_rows(rows, rs.ORDER_LOW_CONFIDENCE_FIRST)
         self.assertEqual([(v, [r["track_id"] for r in rs_]) for v, rs_ in low],
                          [("b.mp4", [2, 3, 1]), ("a.mp4", [2, 1])])  # videos keep first-seen order
-        seen = rs.group_review_rows(rows, rs.ORDER_ORIGINAL)
+        seen = rs.group_review_rows(rows, rs.ORDER_SEEN_IN_VIDEO)
         self.assertEqual([(v, [r["track_id"] for r in rs_]) for v, rs_ in seen],
                          [("b.mp4", [1, 2, 3]), ("a.mp4", [1, 2])])
-        self.assertEqual(rs.group_review_rows([], rs.ORDER_ORIGINAL), [])
+        # The stored value of "Order seen in video" is still the old "original".
+        self.assertEqual(rs.ORDER_SEEN_IN_VIDEO, "original")
+        self.assertIn("original", rs.REVIEW_ORDERS)
+        self.assertEqual(rs.group_review_rows([], rs.ORDER_SEEN_IN_VIDEO), [])
 
     def test_count_unreviewed(self):
         self.assertEqual(rs.count_unreviewed(["confirmed", "", None, "unreviewed", "deleted"]), 3)
