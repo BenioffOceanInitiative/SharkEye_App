@@ -1263,15 +1263,8 @@ def setup_tutorial_tooltips(window) -> None:
     )
     attach(
         window.banner_help_button,
-        "The help menu provides an in-depth walkthrough of SharkEye features.",
-        press_next=True,
-        enable_parent=False,
-        position="bottom",
-        align="right",
-    )
-    attach(
-        window.banner_report_button,
-        "Report a problem or send feedback to the SharkEye team.",
+        "Help provides an in-depth walkthrough of SharkEye features. To report a problem "
+        "or send feedback to the SharkEye team, use Report a Problem in the Help window.",
         press_next=True,
         enable_parent=False,
         position="bottom",
@@ -1451,18 +1444,17 @@ class GuidedTour(QObject):
     _STEP_REVIEW_PAST = 0
     _STEP_SETTINGS = 1
     _STEP_HELP = 2
-    _STEP_REPORT = 3
-    _STEP_SELECT_VIDEOS = 4
-    _STEP_DRONE = 5
-    _STEP_FLIGHT = 6
-    _STEP_PROCESS = 7
-    _STEP_PROCESSING = 8
-    _STEP_FRAME = 9
-    _STEP_MASK_ON = 10
-    _STEP_EDIT_FRAME = 11
-    _STEP_MASK_OFF = 12
-    _STEP_GEAR = 13
-    _STEP_DETECTION_COL_BASE = 14
+    _STEP_SELECT_VIDEOS = 3
+    _STEP_DRONE = 4
+    _STEP_FLIGHT = 5
+    _STEP_PROCESS = 6
+    _STEP_PROCESSING = 7
+    _STEP_FRAME = 8
+    _STEP_MASK_ON = 9
+    _STEP_EDIT_FRAME = 10
+    _STEP_MASK_OFF = 11
+    _STEP_GEAR = 12
+    _STEP_DETECTION_COL_BASE = 13
     _STEP_CONFIRM = _STEP_DETECTION_COL_BASE + len(DETECTION_COLUMN_TIPS)
     _STEP_HOME = _STEP_CONFIRM + 1
 
@@ -1742,7 +1734,6 @@ class GuidedTour(QObject):
             self._step_review_past,
             self._step_settings,
             self._step_help,
-            self._step_report,
             self._step_select_videos,
             self._step_drone,
             self._step_flight_details,
@@ -1777,9 +1768,6 @@ class GuidedTour(QObject):
 
     def _step_help(self) -> None:
         self._show_tooltip(self.window.banner_help_button)
-
-    def _step_report(self) -> None:
-        self._show_tooltip(self.window.banner_report_button)
 
     def _step_select_videos(self) -> None:
         target = self.window.home_page.select_videos_button

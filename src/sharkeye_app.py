@@ -1175,6 +1175,8 @@ class MainWindow(QMainWindow):
         if help_window is None or not help_window.isVisible():
             self._help_docs_window = HelpDocsWindow(guide_path, parent=self)
             self._help_docs_window.replay_tutorial_requested.connect(self.replay_tutorial)
+            self._help_docs_window.report_problem_requested.connect(
+                lambda: self.show_report_problem(parent=self._help_docs_window))
             self._help_docs_window.show()
             return
 
@@ -1197,8 +1199,9 @@ class MainWindow(QMainWindow):
         self.toggle_banner_buttons(review=False)
         start_guided_tour(self)
 
-    def show_report_problem(self):
-        dialog = ReportProblemDialog(parent=self)
+    def show_report_problem(self, parent=None):
+        """The Report a Problem dialog (opened from the Help window's button)."""
+        dialog = ReportProblemDialog(parent=parent or self)
         dialog.exec()
 
     def _start_model_loading(self):
@@ -1346,12 +1349,9 @@ class MainWindow(QMainWindow):
             "Help", "question-circle-fill.svg", "Open the user guide")
         self.banner_help_button.clicked.connect(self.show_help_docs)
 
-        self.banner_report_button = self._make_banner_button(
-            "Report a Problem", "exclamation-circle-fill.svg",
-            "Send feedback to the SharkEye team")
-        self.banner_report_button.clicked.connect(self.show_report_problem)
+        # Report a Problem is a button in the Help window (moved off the banner 2026-12-24).
 
-        # Trailing group: settings + help + report, sized to their content so it hugs
+        # Trailing group: settings + help, sized to their content so it hugs
         # the right edge without spanning the cell (a full-width sibling would repaint
         # over — and erase — the left button beneath it).
         right_group = QWidget()
@@ -1360,7 +1360,6 @@ class MainWindow(QMainWindow):
         right_row.setSpacing(8)
         right_row.addWidget(self.banner_right_button)
         right_row.addWidget(self.banner_help_button)
-        right_row.addWidget(self.banner_report_button)
 
         # All three occupy cell (0, 0). Each is content-sized and edge/center-aligned, so
         # they sit at the left edge, right edge, and true center without overlapping — the
@@ -1400,12 +1399,10 @@ class MainWindow(QMainWindow):
         self.banner_left_button.show()
         self.banner_right_button.show()
 
-        # Help and Report a Problem are reachable from every screen — they are
+        # Help (which holds Report a Problem) is reachable from every screen — it is
         # deliberately never disabled here.
         self.banner_help_button.setEnabled(True)
         self.banner_help_button.show()
-        self.banner_report_button.setEnabled(True)
-        self.banner_report_button.show()
 
         if review == True:
             # Review Window

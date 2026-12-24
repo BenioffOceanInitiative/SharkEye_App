@@ -652,6 +652,9 @@ class HelpDocsWindow(QMainWindow):
     """Window for browsing help documentation parsed from markdown."""
 
     replay_tutorial_requested = pyqtSignal()
+    # "Report a Problem" lives here (it left the top bar on 2026-12-24); the main
+    # window opens the same ReportProblemDialog over this window.
+    report_problem_requested = pyqtSignal()
 
     def __init__(self, markdown_path: str | Path, parent: QWidget | None = None):
         super().__init__(parent)
@@ -708,6 +711,17 @@ class HelpDocsWindow(QMainWindow):
         replay.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         replay.clicked.connect(self.replay_tutorial_requested.emit)
         nav_layout.addWidget(replay)
+
+        report_hint = QLabel("Something not working, or have feedback?")
+        report_hint.setWordWrap(True)
+        nav_layout.addWidget(report_hint)
+        self.report_problem_button = QPushButton("Report a Problem")
+        self.report_problem_button.setToolTip("Send feedback to the SharkEye team")
+        self.report_problem_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.report_problem_button.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                                 QSizePolicy.Policy.Fixed)
+        self.report_problem_button.clicked.connect(self.report_problem_requested.emit)
+        nav_layout.addWidget(self.report_problem_button)
 
         splitter.addWidget(nav_column)
 
