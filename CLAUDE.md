@@ -64,7 +64,7 @@ One command runs everything: `python -m unittest discover -s tests` (from the re
 - `tests/qt_isolation.py` is what keeps the GUI tests off the user's machine state: QSettings go to a temp `.ini` (app defaults every run), `get_results_dir()` to a temp folder, and custom `QDialog.exec()` is auto-rejected. Use it (`isolate()` / `import_app()`) for any new GUI test, and import `sharkeye_app` only through it.
 - Qt aborts the whole process (not an exception) inside a macOS sandbox that hides CPU features ("Incompatible processor ... neon"); the GUI tests probe Qt in a child process first and skip. Agents running these need the sandbox off.
 
-Also run `python src/sharkeye_app.py --smoke-test` after a refactor step (loads YOLO + SAM once). The `*_test.yml` workflows are build/upload smoke checks, not unit tests; no CI job runs `tests/` yet.
+Also run `python src/sharkeye_app.py --smoke-test` after a refactor step (loads YOLO + SAM once). CI: `.github/workflows/tests.yml` runs the suite on every push and pull request (macos-15, the Silicon lock, offscreen Qt, CPU, no secrets) with `SHARKEYE_SKIP_GOLDEN=1`, so the golden and headless-batch tests (which need the weights) run only locally: run them before a release. `build_upload_test.yml` is a build/upload smoke check, not a unit test.
 
 ## Architecture
 

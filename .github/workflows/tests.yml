@@ -1,0 +1,63 @@
+name: Tests
+
+# The unit, GUI and pipeline-helper tests (python -m unittest discover -s tests) on every
+# push and pull request. No secrets and no model weights: the golden and headless-batch
+# tests need the weights and are skipped (SHARKEYE_SKIP_GOLDEN=1); run them locally
+# before a release (CLAUDE.md, "Tests"). Installs the Apple Silicon release lock, so the
+# tests run on the same Qt / torch / OpenCV the Silicon app ships.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    # Same image as the Silicon build (compile-app_macOS_M1.yaml); bump both together.
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    env:
+      SHARKEYE_SKIP_GOLDEN: "1"
+      QT_QPA_PLATFORM: offscreen  # no display on the runner
+      CI: "true"                  # device selection: CPU (utility.select_torch_device)
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Setup Python (arm64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.4"
+          architecture: "arm64"
+
+      - name: Install uv
+        shell: bash
+        run: |
+          python -m pip install "uv==0.14.0"
+          echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
+
+      - name: Cache downloaded packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements/lock-macos-arm64.txt') }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          uv pip sync --python python requirements/lock-macos-arm64.txt
+
+      - name: Run the tests
+        shell: bash
+        run: python -m unittest discover -s tests -v
