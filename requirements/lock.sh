@@ -5,6 +5,7 @@
 # then rebuild and launch the app on that platform before releasing.
 #   requirements/lock.sh            # all platforms
 #   UPGRADE=1 requirements/lock.sh  # also move unpinned packages to their newest release
+#                                   (torch stays: pinned on Silicon and Windows, no newer Intel wheel)
 # Needs uv (https://docs.astral.sh/uv/). uv resolves for every platform from any OS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,26 +32,20 @@ lock requirements/lock-macos-x86_64.txt "macOS x86_64 (Intel), Python $PY" \
   -c requirements/constraints-macos-x86_64.txt --python-platform x86_64-apple-darwin
 
 # Windows: everything from PyPI, except torch/torchvision from the PyTorch index
-# (+cpu by default, +cu118 for the optional NVIDIA build). Resolving against both
-# indexes at once picks old copies the PyTorch index mirrors (requests 2.28, torch
-# 2.2.2), so: resolve from PyPI alone, ask the PyTorch index for its newest torch pair
-# (+cpu: the PyPI version), then lock again with every other package held at the PyPI
-# result. The CPU and GPU builds then differ only in torch/torchvision.
-uv pip compile "${common[@]}" -c requirements/constraints-windows.txt \
+# (+cpu by default, +cu118 for the optional NVIDIA build), pinned per variant in
+# requirements/constraints-windows-<variant>.txt. Resolving against both indexes at once
+# picks old copies the PyTorch index mirrors (requests 2.28, torch 2.2.2), so: resolve
+# from PyPI alone with the CPU pins (PyPI's Windows torch is the CPU build), then lock
+# each variant with every other package held at the PyPI result. The CPU and GPU builds
+# then differ only in torch/torchvision.
+sed -E 's/\+cpu//' requirements/constraints-windows-cpu.txt > "$tmp/cpu-pypi.txt"
+uv pip compile "${common[@]}" -c requirements/constraints-windows.txt -c "$tmp/cpu-pypi.txt" \
   --python-platform x86_64-pc-windows-msvc -o "$tmp/pypi.txt"
 grep -vE '^(torch|torchvision)==' "$tmp/pypi.txt" > "$tmp/others.txt"
-pin() { grep -E "^$1==" "$2" | head -1; }
 for variant in cpu cu118; do
-  if [ "$variant" = cpu ]; then
-    { echo "$(pin torch "$tmp/pypi.txt")+cpu"; echo "$(pin torchvision "$tmp/pypi.txt")+cpu"; } > "$tmp/torch.txt"
-  else
-    printf 'torch\ntorchvision\n' | uv pip compile - --python-version "$PY" --quiet --no-header \
-      --python-platform x86_64-pc-windows-msvc --index-url "https://download.pytorch.org/whl/$variant" \
-      -o "$tmp/pt.txt"
-    { pin torch "$tmp/pt.txt"; pin torchvision "$tmp/pt.txt"; } > "$tmp/torch.txt"
-  fi
   lock "requirements/lock-windows-$variant.txt" "Windows x86_64, Python $PY, torch $variant" \
-    -c requirements/constraints-windows.txt -c "$tmp/others.txt" -c "$tmp/torch.txt" \
+    -c requirements/constraints-windows.txt -c "$tmp/others.txt" \
+    -c "requirements/constraints-windows-$variant.txt" \
     --python-platform x86_64-pc-windows-msvc \
     --extra-index-url "https://download.pytorch.org/whl/$variant" \
     --index-strategy unsafe-best-match --emit-index-url

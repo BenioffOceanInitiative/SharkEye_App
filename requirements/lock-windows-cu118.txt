@@ -234,14 +234,14 @@ sympy==1.14.0
     #   torch
 torch==2.7.1+cu118
     # via
-    #   -c lock.sh:torch.txt
+    #   -c requirements/constraints-windows-cu118.txt
     #   -r requirements.txt
     #   torchvision
     #   ultralytics
     #   ultralytics-thop
 torchvision==0.22.1+cu118
     # via
-    #   -c lock.sh:torch.txt
+    #   -c requirements/constraints-windows-cu118.txt
     #   -r requirements.txt
     #   ultralytics
 tqdm==4.70.2

@@ -73,7 +73,7 @@ jobs:
 
       - name: Verify PyTorch wheel matches the variant
         run: |
-          python -c "import os, torch, cv2; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c, 'cv2', cv2.__version__); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'; assert cv2.__version__.startswith('5.0.'), f'Expected OpenCV 5.0.x (same as macOS Silicon), got {cv2.__version__}'"
+          python -c "import os, torch, cv2; v=os.environ['TORCH_VARIANT']; c=torch.version.cuda; print('torch', torch.__version__, 'cuda', c, 'cv2', cv2.__version__); assert (c is None) if v == 'cpu' else (c or '').startswith('11.8'), f'Expected {v} torch, got {torch.__version__} (cuda {c})'; want={'cpu': '2.16.0+cpu', 'cu118': '2.7.1+cu118'}[v]; assert torch.__version__ == want, f'torch pin (requirements/constraints-windows-{v}.txt) was overridden: {torch.__version__} != {want}'; assert cv2.__version__.startswith('5.0.'), f'Expected OpenCV 5.0.x (same as macOS Silicon), got {cv2.__version__}'"
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
